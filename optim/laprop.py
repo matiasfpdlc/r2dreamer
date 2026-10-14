@@ -47,6 +47,9 @@ class LaProp(Optimizer):
         """Performs a single optimization step."""
 
         for group in self.param_groups:
+            if not group["amsgrad"] and not group["centered"]:
+                self._step_foreach(group)
+                continue
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -116,3 +119,57 @@ class LaProp(Optimizer):
                 p.data.add_(-step_size, exp_avg)
                 if group["weight_decay"] != 0:
                     p.data.add_(-group["weight_decay"], p.data)
+
+    @torch.no_grad()
+    def _step_foreach(self, group):
+        """Same math as the per-parameter loop in :meth:`step` (non-centered, non-amsgrad),
+        batched with ``torch._foreach_*`` ops to avoid ~10 kernel launches per parameter.
+
+        Parameters are bucketed by their bias-correction state so each bucket shares the
+        per-parameter scalars of the reference loop (in practice there is one bucket).
+        """
+        beta1, beta2 = group["betas"]
+        lr, eps, weight_decay = group["lr"], group["eps"], group["weight_decay"]
+        buckets = {}
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            if p.grad.is_sparse:
+                raise RuntimeError("Adam does not support sparse gradients, please consider SparseAdam instead")
+            state = self.state[p]
+            if len(state) == 0:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(p.data)
+                state["exp_avg_lr_1"] = 0.0
+                state["exp_avg_lr_2"] = 0.0
+                state["exp_avg_sq"] = torch.zeros_like(p.data)
+            state["step"] += 1
+            state["exp_avg_lr_1"] = state["exp_avg_lr_1"] * beta1 + (1 - beta1) * lr
+            state["exp_avg_lr_2"] = state["exp_avg_lr_2"] * beta2 + (1 - beta2)
+            key = (state["exp_avg_lr_1"], state["exp_avg_lr_2"], p.device, p.dtype)
+            bucket = buckets.setdefault(key, ([], [], [], []))
+            bucket[0].append(p.data)
+            bucket[1].append(p.grad.data)
+            bucket[2].append(state["exp_avg"])
+            bucket[3].append(state["exp_avg_sq"])
+
+        for (exp_avg_lr_1, exp_avg_lr_2, _, _), (params, grads, exp_avgs, exp_avg_sqs) in buckets.items():
+            bias_correction1 = exp_avg_lr_1 / lr if lr != 0.0 else 1.0
+            step_size = 1 / bias_correction1
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1 - beta2)
+            if params[0].is_cuda:
+                # On CUDA ``Tensor.div(scalar)`` multiplies by the float32 reciprocal, whereas
+                # ``_foreach_div`` divides; use the reciprocal so results stay bit-identical.
+                inv = (torch.tensor(1.0) / torch.tensor(exp_avg_lr_2, dtype=torch.float32)).item()
+                denom = torch._foreach_mul(exp_avg_sqs, inv)
+            else:
+                denom = [t.div(exp_avg_lr_2) for t in exp_avg_sqs]
+            torch._foreach_sqrt_(denom)
+            torch._foreach_add_(denom, eps)
+            step_of_this_grad = torch._foreach_div(grads, denom)
+            torch._foreach_mul_(exp_avgs, beta1)
+            torch._foreach_add_(exp_avgs, step_of_this_grad, alpha=(1 - beta1) * lr)
+            torch._foreach_add_(params, exp_avgs, alpha=-step_size)
+            if weight_decay != 0:
+                torch._foreach_add_(params, params, alpha=-weight_decay)
