@@ -45,23 +45,27 @@ class BlockLinear(nn.Module):
         # (..., I)
         batch_shape = x.shape[:-1]
         # Reshape to expose block dimension.
-        # (..., I) -> (..., G, I/G)
-        x = x.view(*batch_shape, self.blocks, self.in_ch // self.blocks)
+        # (..., I) -> (N, G, I/G)
+        x = x.reshape(-1, self.blocks, self.in_ch // self.blocks)
 
-        # Block-wise multiplication
-        # (..., G, I/G), (O/G, I/G, G) -> (..., G, O/G)
-        x = torch.einsum("...gi,oig->...go", x, self.weight)
+        # Block-wise multiplication, same contraction as einsum("...gi,oig->...go").
+        # The (O/G, I/G, G) weight is not a layout cuBLAS can batch over, so make the
+        # (G, I/G, O/G) copy explicit: inside a compiled graph the identical copies of all
+        # RSSM steps are merged into one, instead of bmm copying the weight on every call.
+        # (O/G, I/G, G) -> (G, I/G, O/G)
+        weight = self.weight.permute(2, 1, 0).contiguous()
+        # (G, N, I/G) @ (G, I/G, O/G) -> (G, N, O/G)
+        x = torch.bmm(x.transpose(0, 1), weight)
         # Merge block dimension back.
-        # (..., G, O/G) -> (..., O)
-        x = x.reshape(*batch_shape, self.out_ch)
+        # (G, N, O/G) -> (N, G, O/G) -> (..., O)
+        x = x.transpose(0, 1).reshape(*batch_shape, self.out_ch)
         return x + self.bias
 
 
-# Speed (2026-10-08, compile-speed branch; off unless KLASK_CONV_FAST=1): for stride-1, dilation-1, odd
-# kernels TF "SAME" padding is symmetric (k // 2 per side), so the convolution's own zero padding gives the
-# identical result without F.pad's full copy of every activation map; conv weights and activations are
-# kept channels-last, the layout of the fast fp16 cuDNN kernels (the NHWC inputs are already a
-# channels-last view, so no conversion copies are needed).
+# Speed (2026-10-08, compile-speed branch; off unless KLASK_CONV_FAST=1): conv weights and activations
+# are kept channels-last, the layout of the fast fp16 cuDNN kernels (the NHWC inputs are already a
+# channels-last view, so no conversion copies are needed).  The symmetric 'SAME' padding fast path in
+# Conv2dSamePad is always on (identical result, see Conv2dSamePad._forward_symmetric).
 CONV_FAST = os.environ.get("KLASK_CONV_FAST", "0") == "1"
 
 
@@ -72,13 +76,16 @@ class Conv2dSamePad(nn.Conv2d):
         i_div_s_ceil = (i + s - 1) // s
         return max((i_div_s_ceil - 1) * s + (k - 1) * d + 1 - i, 0)
 
+    # Tensor-core convolution kernels want channel counts that are multiples of this.
+    _CHANNEL_ALIGN = 8
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (CONV_FAST and self.stride == (1, 1) and self.dilation == (1, 1) and self.kernel_size[0] % 2 == 1
-                and self.kernel_size[1] % 2 == 1 and self.padding == (0, 0)):
-            return F.conv2d(x, self.weight, self.bias, 1, (self.kernel_size[0] // 2, self.kernel_size[1] // 2), 1, self.groups)
         ih, iw = x.size()[-2:]
         pad_h = self._calc_same_pad(ih, self.kernel_size[0], self.stride[0], self.dilation[0])
         pad_w = self._calc_same_pad(iw, self.kernel_size[1], self.stride[1], self.dilation[1])
+
+        if pad_h % 2 == 0 and pad_w % 2 == 0 and self.padding == (0, 0) and self.groups == 1:
+            return self._forward_symmetric(x, pad_h // 2, pad_w // 2)
 
         if pad_h > 0 or pad_w > 0:
             x = F.pad(
@@ -95,6 +102,44 @@ class Conv2dSamePad(nn.Conv2d):
             self.dilation,
             self.groups,
         )
+
+    def _forward_symmetric(self, x: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
+        """Same convolution as the explicit-``F.pad`` path, computed more efficiently.
+
+        * Symmetric 'SAME' padding is passed to the convolution itself (identical zero
+          padding, but no padded copy of the activation is materialized).
+        * Channel counts that are not a multiple of ``_CHANNEL_ALIGN`` (e.g. RGB in/out) are
+          zero-padded: extra input channels only add exact zeros to every sum, extra output
+          channels are sliced off.  This lets cuDNN use tensor-core kernels.
+        """
+        weight, bias = self.weight, self.bias
+        out_ch, in_ch = weight.shape[:2]
+        pad_in = -in_ch % self._CHANNEL_ALIGN
+        pad_out = -out_ch % self._CHANNEL_ALIGN
+        if pad_in:
+            x = F.pad(x, [0, 0, 0, 0, 0, pad_in])
+            weight = F.pad(weight, [0, 0, 0, 0, 0, pad_in])
+        if pad_out:
+            weight = F.pad(weight, [0, 0, 0, 0, 0, 0, 0, pad_out])
+            bias = None if bias is None else F.pad(bias, [0, pad_out])
+        out = F.conv2d(x, weight, bias, self.stride, (pad_h, pad_w), self.dilation, self.groups)
+        return out[:, :out_ch] if pad_out else out
+
+
+class NearestUpsample2x(nn.Module):
+    """``nn.Upsample(scale_factor=2, mode="nearest")`` written as a broadcast.
+
+    Produces the same output, but its backward is a 2x2 block sum instead of the
+    scatter-add (``index_put`` with accumulation) that the generic nearest-upsample
+    lowering uses, which is much slower on the GPU.  Works in channels-last order so the
+    result stays channels-last for the following convolution.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        x = x.permute(0, 2, 3, 1)  # (B, H, W, C)
+        x = x[:, :, None, :, None, :].expand(b, h, 2, w, 2, c).reshape(b, 2 * h, 2 * w, c)
+        return x.permute(0, 3, 1, 2)
 
 
 class RMSNorm2D(nn.RMSNorm):
@@ -272,12 +317,12 @@ class ConvDecoder(nn.Module):
         layers = []
         in_dim = self.depths[-1]
         for depth in reversed(self.depths[:-1]):
-            layers.append(nn.Upsample(scale_factor=2, mode="nearest"))
+            layers.append(NearestUpsample2x())
             layers.append(Conv2dSamePad(in_dim, depth, self.kernel_size, stride=1, bias=True))
             layers.append(RMSNorm2D(depth, eps=1e-04, dtype=torch.float32))
             layers.append(act())
             in_dim = depth
-        layers.append(nn.Upsample(scale_factor=2, mode="nearest"))
+        layers.append(NearestUpsample2x())
         layers.append(Conv2dSamePad(in_dim, self._shape[0], self.kernel_size, stride=1, bias=True))
         self.layers = nn.Sequential(*layers)
         self.apply(weight_init_)
