@@ -23,7 +23,8 @@ Checks:
     (inf, NaN through the zero-initialised weights) at scales where reinforce does not. The scaler catches it,
     skips the whole update and halves the scale; from the GPU default 65536 the scale backs off, then training
     proceeds (the state run 1m_s80_eff_nonoise_dynbp: 128 at 5k steps, recovering to 8k-32k; reinforce 131k);
-  - compiled (compile_mode default, as the run): same losses and actor gradient as eager; the same graph-break
+  - compiled (compile_mode default: the run's reduce-overhead without CUDA graphs, which CPU lacks): same losses
+    and actor gradient as eager; the same graph-break
     reasons as reinforce (two more graphs: the ReturnEMA quantile break, which reinforce has too, now sits inside
     the nested _actor_critic_dynbp, so the parent frame is split at that call as well), no recompilation after the
     warm-up updates.
@@ -71,7 +72,7 @@ RUN_MODEL = {
     "viz_decoder_batch": 4,
     "imag_opponent_recompute": True,
     "compile": True,
-    "compile_mode": "default",
+    "compile_mode": "reduce-overhead",
     "inference_compile_mode": "default",
     "loss_scales": {"smoothness": 0.002, "barlow": 0.0125},
 }
@@ -95,6 +96,7 @@ def _config(arm, actor_grad="reinforce", compile=False, checkpoint=None):
     root = OmegaConf.create({"device": DEVICE, "env": {"encoder": dict(keys), "decoder": dict(keys)}})
     root.model = OmegaConf.merge(base, size, OmegaConf.create(RUN_MODEL))
     m = root.model
+    m.compile_mode = "default"  # the run's reduce-overhead adds CUDA graphs, which need a GPU
     m.deter, m.hidden, m.discrete, m.depth, m.units = 64, 32, 4, 4, 32
     m.rssm.stoch = 4
     m.imag_horizon = 4
@@ -300,7 +302,7 @@ def test_reinforce_updates_are_bit_identical_to_fb24636(tmp_path, arm, scale):
 
 @pytest.mark.parametrize("arm", ARMS)
 def test_reinforce_compiled_is_bit_identical_to_fb24636(tmp_path, monkeypatch, arm):
-    """The run compiles the training step (compile_mode default) and the option-A recompute."""
+    """The run compiles the training step and the option-A recompute (here with compile_mode default)."""
     pytest.importorskip("torch._inductor")
     _private_inductor_cache(tmp_path, monkeypatch)
     Ref = _reference_dreamer_cls(tmp_path)
@@ -547,7 +549,7 @@ def test_float16_overflow_skips_the_whole_update():
 
 
 # ---------------------------------------------------------------------------
-# compiled (compile_mode default, as the run)
+# compiled (compile_mode default, the run's reduce-overhead without CUDA graphs)
 # ---------------------------------------------------------------------------
 
 
