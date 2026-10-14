@@ -12,6 +12,76 @@ import torch
 from torch.profiler import ProfilerActivity
 
 
+class _OverlappedUpdater:
+    """Runs ``agent.update`` on a worker thread and its own CUDA stream (``trainer.overlap_update``,
+    single GPU), so the updates of iteration k execute while the main thread steps the env for k+1.
+
+    :meth:`wait` is called before anything that reads weights, optimizer or replay buffer (act, eval,
+    rotation, checkpointing, logging), so every consumer sees exactly the weights and samples of inline
+    updates; only the interleaving of CUDA RNG draws between env and update differs.
+    """
+
+    def __init__(self, agent, replay_buffer):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._agent = agent
+        self._replay_buffer = replay_buffer
+        self._stream = torch.cuda.Stream(agent.train_device)
+        self._pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="dreamer_update", initializer=self._init_thread
+        )
+        self._future = None
+
+    @staticmethod
+    def _init_thread():
+        """CUDA graph trees keep thread-local state that is only set up for the importing thread;
+        mirror that setup so ``compile_mode="reduce-overhead"`` works on the update thread."""
+        from collections import defaultdict
+
+        from torch._inductor import cudagraph_trees
+
+        if not hasattr(cudagraph_trees.local, "tree_manager_containers"):
+            cudagraph_trees.local.tree_manager_containers = {}
+            cudagraph_trees.local.tree_manager_locks = defaultdict(threading.Lock)
+            torch._C._stash_obj_in_tls("tree_manager_containers", cudagraph_trees.local.tree_manager_containers)
+            torch._C._stash_obj_in_tls("tree_manager_locks", cudagraph_trees.local.tree_manager_locks)
+
+    def _run(self, num, sample):
+        with torch.cuda.stream(self._stream):
+            metrics = {}
+            for i in range(num):
+                metrics = self._agent.update(self._replay_buffer, sample=sample if i == 0 else None)
+            done = torch.cuda.Event()
+            done.record(self._stream)
+        return metrics, done
+
+    def dispatch(self, num):
+        assert self._future is None, "previous updates were not collected"
+        # Order the update after everything the main thread already enqueued.
+        self._stream.wait_stream(torch.cuda.current_stream(self._agent.train_device))
+        # Sample the first batch here, on the main thread: it is the same point in program order
+        # as with inline updates, and uncontended it is much faster than on the update thread
+        # while the env steps.  The host-to-device copy is issued on the update stream.
+        with torch.cuda.stream(self._stream):
+            sample = self._replay_buffer.sample()
+        self._future = self._pool.submit(self._run, num, sample)
+
+    def wait(self):
+        """Block until dispatched updates are issued; return their last metrics (or None)."""
+        if self._future is None:
+            return None
+        future, self._future = self._future, None
+        metrics, done = future.result()
+        torch.cuda.current_stream(self._agent.train_device).wait_event(done)
+        return metrics
+
+    def close(self):
+        try:
+            self.wait()
+        finally:
+            self._pool.shutdown(wait=True)
+
+
 class OnlineTrainer:
     # Dump all thread stacks when the training thread makes no progress this long.
     _STALL_DUMP_S = 600.0
@@ -64,6 +134,10 @@ class OnlineTrainer:
         else:
             self._step = 0
         self._fps = tools.FPSTracker()
+        # Single GPU only: overlap each iteration's updates with the next env step. Unset: only when
+        # the training step runs as CUDA graphs; otherwise the update thread competes with the env
+        # step for the GIL and both get slower.
+        self._overlap_update = getattr(config, "overlap_update", None)
         # Profiling config (optional section in trainer config).
         _prof_raw = getattr(config, "profiling", None)
         if _prof_raw is not None:
@@ -399,6 +473,28 @@ class OnlineTrainer:
         self._train_exception = None
         stop_event = threading.Event()
         train_thread = self._train_thread = None
+        updater = None
+        overlap = self._overlap_update
+        if overlap is None:
+            overlap = getattr(agent, "_compile", False) and getattr(agent, "_compile_mode", None) in (
+                "reduce-overhead", "max-autotune")
+        # Needs CUDA; skipped with deterministic_run, since the env and the update then draw
+        # CUDA random numbers concurrently (same distribution, not the same run twice).
+        if (overlap and not self._async_training and agent.train_device.type == "cuda"
+                and not torch.are_deterministic_algorithms_enabled()):
+            updater = _OverlappedUpdater(agent, self.replay_buffer)
+            print("Overlapping each iteration's updates with the next env step (trainer.overlap_update).")
+        # The first few dispatches after warmup are waited for immediately so any remaining
+        # CUDA graph recording finishes before the main thread runs concurrently.
+        _overlap_sync_dispatches = 3
+
+        def _collect_updates():
+            """Wait for overlapped updates (no-op otherwise); keeps train_metrics current."""
+            nonlocal train_metrics
+            if updater is not None:
+                metrics = updater.wait()
+                if metrics:
+                    train_metrics = metrics
 
         # Level 1 main-loop timing accumulators (reset each log window).
         _main_timing = {
@@ -427,6 +523,7 @@ class OnlineTrainer:
                 if _eval_due and self.eval_episode_num <= 0 and hasattr(self, "rotation_hook"):
                     # No evaluation games: only the between-window hook (e.g. the PFSP opponent rotation), with
                     # training paused; the running training games continue.
+                    _collect_updates()
                     if self._async_training and _training_in_flight:
                         _num, _metrics = self._wait_train_result()
                         train_metrics = _metrics or train_metrics
@@ -440,6 +537,7 @@ class OnlineTrainer:
                     if _training_started:
                         self._resume_training()
                 if _eval_due and self.eval_episode_num > 0:
+                    _collect_updates()
                     # Wait for all in-flight training to finish so metrics
                     # and weights are fully up to date before eval.
                     if self._async_training and _training_in_flight:
@@ -481,6 +579,7 @@ class OnlineTrainer:
 
                 # --- Periodic checkpoint saving ---
                 if self._save_fn is not None and self._should_save is not None and self._should_save(self._step):
+                    _collect_updates()
                     if self._async_training and _training_in_flight:
                         _num, _metrics = self._wait_train_result()
                         train_metrics = _metrics or train_metrics
@@ -520,6 +619,7 @@ class OnlineTrainer:
                 trans, done = stepper.step(act.detach(), done.detach())
                 _main_timing["env_step_ms"] += (time.perf_counter() - _t) * 1000
 
+                _collect_updates()
                 _t = time.perf_counter()
                 act, agent_state = agent.act(trans.clone(), agent_state, eval=False)
                 _main_timing["act_inference_ms"] += (time.perf_counter() - _t) * 1000
@@ -571,9 +671,16 @@ class OnlineTrainer:
                         # Phase 2: Warmup compile (sequential, main thread)
                         # =====================================================
                         _warmup_count = 10
-                        print(f"Warmup: {_warmup_count} updates on main thread (triggers torch.compile)...")
-                        for _ in range(_warmup_count):
-                            train_metrics = agent.update(self.replay_buffer)
+                        if updater is not None:
+                            # Compile and record CUDA graphs on the update thread (CUDA graph trees
+                            # are per thread) while the main thread waits.
+                            print(f"Warmup: {_warmup_count} updates on the update thread (triggers torch.compile)...")
+                            updater.dispatch(_warmup_count)
+                            _collect_updates()
+                        else:
+                            print(f"Warmup: {_warmup_count} updates on main thread (triggers torch.compile)...")
+                            for _ in range(_warmup_count):
+                                train_metrics = agent.update(self.replay_buffer)
                         update_count += _warmup_count
                         if self._async_training:
                             # =================================================
@@ -598,8 +705,12 @@ class OnlineTrainer:
                             print("Training runs inline on main thread (sim and train share a device).")
                             if self._should_pretrain() and self.pretrain > 0:
                                 print(f"Pretrain: running {self.pretrain} updates inline...")
-                                for _ in range(self.pretrain):
-                                    train_metrics = agent.update(self.replay_buffer)
+                                if updater is not None:
+                                    updater.dispatch(self.pretrain)
+                                    _collect_updates()
+                                else:
+                                    for _ in range(self.pretrain):
+                                        train_metrics = agent.update(self.replay_buffer)
                                 update_count += self.pretrain
                     else:
                         if self._async_training:
@@ -616,12 +727,22 @@ class OnlineTrainer:
                                 _training_in_flight = True
                         else:
                             update_num = self._updates_needed(self._step)
-                            for _ in range(update_num):
-                                train_metrics = agent.update(self.replay_buffer)
+                            if updater is not None:
+                                if update_num > 0:
+                                    updater.dispatch(update_num)
+                                    if _overlap_sync_dispatches > 0:
+                                        _overlap_sync_dispatches -= 1
+                                        _collect_updates()
+                            else:
+                                for _ in range(update_num):
+                                    train_metrics = agent.update(self.replay_buffer)
                             update_count += update_num
 
                 # --- Log training metrics ---
-                if self._should_log(self._step) and train_metrics:
+                _log_now = self._should_log(self._step)
+                if _log_now:
+                    _collect_updates()
+                if _log_now and train_metrics:
                     if episode_scores:
                         self.logger.scalar("episode/score", sum(episode_scores) / len(episode_scores))
                         self.logger.scalar("episode/length", sum(episode_lengths) / len(episode_lengths))
@@ -691,6 +812,8 @@ class OnlineTrainer:
                     ).start()
 
         finally:
+            if updater is not None:
+                updater.close()
             if self._async_training and train_thread is not None:
                 if _training_in_flight:
                     try:

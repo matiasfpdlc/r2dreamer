@@ -1015,8 +1015,11 @@ class Dreamer(nn.Module):
         error = (model - truth + 1.0) / 2.0
         return torch.cat([truth, model, error], 2)
 
-    def update(self, replay_buffer):
+    def update(self, replay_buffer, sample=None):
         """Sample a batch from replay and perform one optimization step.
+
+        ``sample`` optionally provides a ``replay_buffer.sample()`` result taken by the
+        caller (the overlapped trainer samples on the main thread at dispatch time).
 
         When ``micro_batch_size < batch_size``, the sampled batch is split into
         micro-batches and gradients are accumulated before the optimizer step.
@@ -1101,7 +1104,8 @@ class Dreamer(nn.Module):
 
         torch.cuda.nvtx.range_push("sample")
         _timer.start("sample")
-        sample = replay_buffer.sample()
+        if sample is None:
+            sample = replay_buffer.sample()
         _timer.stop("sample")
         torch.cuda.nvtx.range_pop()
         if sample is None:
