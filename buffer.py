@@ -487,9 +487,9 @@ class PrioritizedBuffer(Buffer):
             self._priority[indices[:, 0], indices[:, 1]] = self._baseline_priority
             self._transitions_added += len(data)
             # Accumulate indices per episode for later priority update.
-            episode_ids = data["episode"]
-            for i in range(len(episode_ids)):
-                self._episode_indices[episode_ids[i].item()].append(indices[i : i + 1])
+            episode_ids = data["episode"].tolist()  # one device sync instead of one per env
+            for i, episode_id in enumerate(episode_ids):
+                self._episode_indices[episode_id].append(indices[i : i + 1])
 
     # ------------------------------------------------------------------
     # Event-anchored windows (mode "events")
