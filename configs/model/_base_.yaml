@@ -4,14 +4,31 @@ imag_horizon: 15
 horizon: 333
 lamb: 0.95
 compile: True                  # enable torch.compile
+amp_dtype: float16             # mixed precision of the training step: float16 (GradScaler loss scaling) | bfloat16 (no scaler, no overflow skipping)
 compile_mode: "reduce-overhead" # torch.compile mode for training: "reduce-overhead" | "max-autotune" | "max-autotune-no-cudagraphs" | "default"
 inference_compile_mode: null    # torch.compile mode for inference copies (act/video_pred). null = same as compile_mode, "none" = no compilation
 log_grads: False
 device: ${device}
 rep_loss: "r2dreamer" # r2dreamer/dreamer/infonce/dreamerpro
+viz_decoder: false # decoder-free rep_loss: also train an image decoder on a detached state (videos/probes only)
+viz_decoder_batch: 0 # train the visualisation decoder on the first N rows of each micro-batch (0 = all)
+imag_opponent_recompute: false # selfplay imagination: recompute the active opponent's latents per update (option A)
+opponent_dropout: # D-RSSM-drop: mask the opponent command of whole training windows with probability p
+  p: 0.0
+  flag: false # add an availability bit (1 = command known, 0 = unknown) to the transition input
+explore_noise: # temporally correlated (AR(1)) noise in collected actions; tau = correlation time [s], 0 = white noise
+  tau: 0.0
+  dt: 0.02 # environment step [s] (50 Hz)
+prio_burn_in: 8 # learned sequence priorities: steps after a window/episode start left out of the error stats
 opponent_separation: false
 imag_opponent: 'random' # "random" | "zero" | "selfplay"
+imag_opponent_world: separate # selfplay imagination: "separate" (opponent rolls its own prior) | "shared" (opponent observes our decoded state each step; state input, needs imag_opponent_recompute and a seat map)
 trajectory_mirroring: false
+actor_grad: reinforce # actor gradient: "reinforce" (DreamerV3, default) | "dynamics" (backpropagation through the frozen
+                      # world model into reparameterised actions; one training GPU, continuous actions) | "mix".
+                      # With imag_opponent_world shared the opponent's perception and reaction stay detached (environment)
+actor_grad_mix: 0.5 # actor_grad mix only: weight of the dynamics term (DreamerV2 "both"), the rest is reinforce
+actor_grad_checkpoint: true # dynamics/mix: recompute imagined prior steps and frozen heads in backward (50M state: +2.8 GB, not +8.7)
 
 lr: 4e-5
 agc: 0.3
@@ -31,6 +48,8 @@ loss_scales:
   con: 1.0
   dyn: 1.0
   rep: 0.1
+  u_dyn: 1.0   # opponent latent: KL(sg q || p), trains the opponent model (prior)
+  u_rep: 0.05  # opponent latent: KL(q || sg p), below rep so opponent innovation goes to u
   policy: 1.0
   value: 1.0
   repval: 0.3
@@ -70,6 +89,12 @@ rssm:
   norm: ${model.norm}
   unimix_ratio: 0.01
   initial: 'learned'
+  opponent_latent: # OL-RSSM: latent opponent input u_t instead of the opponent's command
+    enabled: false
+    groups: 2
+    classes: 16
+    hidden: 256
+    embed_proj: 512
   device: ${device}
 
 encoder:

@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import distributions as torchd
 from torch.nn import functional as F
@@ -212,6 +214,37 @@ class Bound:
 
     def log_prob(self, x):
         return self._dist.log_prob(x)
+
+
+def normal_loc_scale(dist):
+    """(loc, scale) of a normal action distribution (bounded_normal or normal_std_fixed)."""
+    d = dist._dist if isinstance(dist, Bound) else dist
+    if isinstance(d, torchd.independent.Independent):
+        d = d.base_dist
+    return d.loc, d.scale
+
+
+def ar1_noise(prev, rho, reset):
+    """Unit-variance AR(1) noise: eps_t = rho * eps_{t-1} + sqrt(1 - rho^2) * xi_t, xi_t ~ N(0, 1).
+
+    ``prev``: (B, A) previous noise, or None to start fresh; ``reset``: (B,) bool, rows that start
+    fresh (episode starts). rho = 0 is white noise. Each step's marginal stays N(0, 1), so a sample
+    ``loc + scale * eps`` has the policy's own per-step distribution, only correlated in time.
+    """
+    xi = torch.randn_like(prev)
+    if rho <= 0:
+        return xi
+    eps = rho * prev + math.sqrt(1.0 - rho * rho) * xi
+    return torch.where(reset.reshape(-1, *([1] * (prev.dim() - 1))), xi, eps)
+
+
+def sample_with_noise(dist, eps):
+    """Reparameterised sample of a normal action distribution with the given standard-normal noise."""
+    loc, scale = normal_loc_scale(dist)
+    out = loc + scale * eps.to(loc.dtype)
+    if isinstance(dist, Bound):
+        out = out / torch.clip(torch.abs(out), min=1.0).detach()
+    return out
 
 
 def bounded_normal(x, min_std, max_std, **kwargs):

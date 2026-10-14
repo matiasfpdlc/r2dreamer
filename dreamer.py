@@ -1,8 +1,10 @@
 import copy
 import math
+import os
 import time
 from collections import OrderedDict
 
+import distributions as dists
 import networks
 import rssm
 import tools
@@ -15,6 +17,55 @@ from tools import to_f32
 from torch import nn
 from torch.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import LambdaLR
+from torch.utils.checkpoint import checkpoint
+
+
+def _opponent_input(opp, available, flag):
+    """Opponent part of the world-model action: the command masked by its availability
+    (..., 1), plus the availability bit when ``flag`` (D-RSSM-drop)."""
+    masked = opp * available
+    return torch.cat([masked, available], dim=-1) if flag else masked
+
+
+# Loss names used by the agent itself. A reconstructed observation key with one of these
+# names (state-based runs reconstruct "policy", the KLASK state vector) is logged and
+# scaled as "recon_<key>", so it can neither overwrite nor be overwritten by that loss.
+_AGENT_LOSS_NAMES = frozenset(
+    {"dyn", "rep", "rew", "con", "policy", "value", "repval", "barlow", "infonce", "dreamerpro", "smoothness"}
+)
+
+
+def _recon_name(key):
+    return f"recon_{key}" if key in _AGENT_LOSS_NAMES else key
+
+
+def lambda_return(last, term, reward, value, boot, disc, lamb):
+    """TD(lambda) returns (B, T-1, 1) from (B, T, 1) inputs; differentiable (``Dreamer._lambda_return``
+    is the same under no_grad).
+
+    lamb=1 means discounted Monte Carlo return.
+    lamb=0 means fixed 1-step return.
+    """
+    assert last.shape == term.shape == reward.shape == value.shape == boot.shape
+    live = (1 - to_f32(term))[:, 1:] * disc
+    cont = (1 - to_f32(last))[:, 1:] * lamb
+    interm = reward[:, 1:] + (1 - cont) * live * boot[:, 1:]
+    out = [boot[:, -1]]
+    for i in reversed(range(live.shape[1])):
+        out.append(interm[:, i] + live[:, i] * cont[:, i] * out[-1])
+    return torch.stack(list(reversed(out))[:-1], 1)
+
+
+# Actor gradient estimators (model.actor_grad, branch actor-dynbp 2026-10-12).
+ACTOR_GRADS = ("reinforce", "dynamics", "mix")
+
+
+def _availability(obs, opp):
+    """(..., 1) availability of the opponent command in ``obs`` (default: known)."""
+    avail = obs.get("opponent_action_available") if hasattr(obs, "get") else None
+    if avail is None:
+        return torch.ones(*opp.shape[:-1], 1, dtype=opp.dtype, device=opp.device)
+    return avail.to(device=opp.device, dtype=opp.dtype).reshape(*opp.shape[:-1], 1)
 
 
 class PerfTimer:
@@ -85,11 +136,66 @@ class Dreamer(nn.Module):
         # Opponent separation: feed opponent actions to the world model
         self.opponent_separation = bool(getattr(config, "opponent_separation", False))
         self._imag_opponent = str(getattr(config, "imag_opponent", "random"))
+        # Aligned timing: obs_t is predicted from (a_{t-1}, o_{t-1}), the two
+        # commands executed together. Legacy timing used o_{t-2}.
+        self.aligned_opponent_action = bool(getattr(config, "aligned_opponent_action", False))
         # Opponent networks for "selfplay" imagination mode — set externally
         # via set_imag_opponent_networks() after the self-play wrapper creates them.
         self._imag_opp_rssm = None
         self._imag_opp_actor = None
-        wm_act_dim = self.act_dim * 2 if self.opponent_separation else self.act_dim
+        # Schedule phase of the opponent currently loaded into the imagination
+        # networks. Replay rows recorded against another phase carry opponent
+        # latents of a different model and are not used as imagination starts.
+        # None disables the check (ordinary self-play).
+        self._imag_opp_phase = None
+        # Imagination opponent encoder (option A): the active opponent re-reads every
+        # sampled window from its own seat, so all rows get valid opponent starts.
+        self._imag_opp_encoder = None
+        self._opp_recompute = bool(getattr(config, "imag_opponent_recompute", False))
+        # Compiled version of the recompute (None = not built yet, False = fell back to eager).
+        self._opp_observe_compiled = None
+        # Opponent's world in self-play imagination (model.imag_opponent_world): "separate" (default)
+        # = the opponent RSSM rolls its own prior open loop and never sees our imagined state;
+        # "shared" = every imagined step our decoded next state, seen from the opponent's seat, is
+        # the opponent's observation (its encoder + posterior step), so it plays on the same
+        # imagined ball. State input only; needs option A (the opponent encoder).
+        self._imag_opp_world = str(getattr(config, "imag_opponent_world", "separate"))
+        if self._imag_opp_world not in ("separate", "shared"):
+            raise ValueError(f"model.imag_opponent_world must be 'separate' or 'shared', got {self._imag_opp_world!r}")
+        if self._imag_opp_world == "shared" and not self._opp_recompute:
+            raise ValueError("model.imag_opponent_world 'shared' needs model.imag_opponent_recompute=true (the opponent encoder)")
+        # Seat map of "shared" ({obs key: (index, sign)}: opponent view = own[..., index] * sign),
+        # installed by the caller with set_imag_opponent_view (only the env knows its layout).
+        self._imag_opp_view = None
+        # Latent opponent input (OL-RSSM): u_t instead of the opponent's command.
+        _ol_cfg = getattr(config.rssm, "opponent_latent", None)
+        self.opponent_latent = bool(_ol_cfg is not None and getattr(_ol_cfg, "enabled", False))
+        if self.opponent_latent and self.opponent_separation:
+            raise ValueError("rssm.opponent_latent and opponent_separation are mutually exclusive")
+        # Sequence priorities: the first `prio_burn_in` steps after a window start or
+        # an episode start are left out of the per-sequence error statistics (stale or
+        # cold start latents there say nothing about the data).
+        self._prio_burn_in = int(getattr(config, "prio_burn_in", 8))
+        # Visualisation decoder trained on the first rows of each micro-batch only (0 = all).
+        self._viz_decoder_batch = int(getattr(config, "viz_decoder_batch", 0))
+        if self.data_parallel and (self.opponent_latent or self._opp_recompute):
+            raise ValueError("opponent_latent / imag_opponent_recompute support one training GPU only")
+        # Conditioning dropout (D-RSSM-drop): during training whole windows lose the opponent
+        # command with probability p; with `flag` an availability bit tells the model whether
+        # the command is known (0 = unknown, the deployable condition), instead of a bare zero.
+        _od = getattr(config, "opponent_dropout", None)
+        self.opponent_dropout_p = float(getattr(_od, "p", 0.0) or 0.0) if _od is not None else 0.0
+        self.opponent_flag = bool(getattr(_od, "flag", False)) if _od is not None else False
+        if (self.opponent_dropout_p > 0 or self.opponent_flag) and not self.opponent_separation:
+            raise ValueError("opponent_dropout needs opponent_separation (an opponent command input)")
+        wm_act_dim = self.act_dim * 2 + int(self.opponent_flag) if self.opponent_separation else self.act_dim
+        self.wm_act_dim = wm_act_dim
+        # Temporally correlated exploration noise for collected actions (act with eval=False only):
+        # unit-variance AR(1) noise with correlation time tau [s], rho = exp(-dt / tau); tau = 0 is the
+        # usual white noise. Imagination, eval=True and the tournament are unaffected.
+        _en = getattr(config, "explore_noise", None)
+        _tau = float(getattr(_en, "tau", 0.0) or 0.0) if _en is not None else 0.0
+        self.explore_rho = math.exp(-float(getattr(_en, "dt", 0.02)) / _tau) if _tau > 0 else 0.0
 
         # World model components
         shapes = {k: tuple(v.shape) for k, v in obs_space.spaces.items()}
@@ -113,6 +219,41 @@ class Dreamer(nn.Module):
             self.act_discrete = True
         else:
             config.actor.dist = config.actor.dist.cont
+
+        # Actor gradient (model.actor_grad, branch actor-dynbp 2026-10-12):
+        #  - "reinforce" (default): score-function gradient with the normalised advantage, imagination
+        #    under no_grad (the unchanged DreamerV3 path);
+        #  - "dynamics": dynamics backpropagation (DreamerV1/V2 "dynamics"): the actor maximises the
+        #    normalised lambda return of a differentiable imagination, gradients flowing through the
+        #    frozen world model's prior transitions, the reward/continuation heads and the critic
+        #    bootstrap into the actor's reparameterised action samples (see _actor_critic_dynbp);
+        #  - "mix": actor_grad_mix * dynamics + (1 - actor_grad_mix) * reinforce objective (DreamerV2 "both").
+        # actor_grad_checkpoint (dynamics/mix): recompute the imagined prior steps and the frozen heads in backward
+        # instead of storing their activations. 50M state model, 2560 starts x 16 steps, float16 autocast (CPU
+        # measurement, branch actor-dynbp): ~2.8 GB of activations over reinforce with it, ~8.7 GB without.
+        self.actor_grad = str(getattr(config, "actor_grad", "reinforce"))
+        self.actor_grad_mix = float(getattr(config, "actor_grad_mix", 0.5))
+        self.actor_grad_checkpoint = bool(getattr(config, "actor_grad_checkpoint", True))
+        if self.actor_grad not in ACTOR_GRADS:
+            raise ValueError(f"model.actor_grad must be one of {ACTOR_GRADS}, got {self.actor_grad!r}")
+        if self.actor_grad != "reinforce":
+            if self.actor_grad == "mix" and not 0.0 <= self.actor_grad_mix <= 1.0:
+                raise ValueError(f"model.actor_grad_mix must be in [0, 1], got {self.actor_grad_mix}")
+            if self.act_discrete:
+                raise ValueError(
+                    f"model.actor_grad={self.actor_grad} needs a continuous, reparameterisable action distribution "
+                    "(bounded_normal); discrete actors only have biased straight-through samples"
+                )
+            if self.data_parallel:
+                raise ValueError(
+                    f"model.actor_grad={self.actor_grad} supports one training GPU only: the data-parallel split "
+                    "path (_forward_world_model / _forward_actor_critic_and_backward) detaches the imagination"
+                )
+            if self.opponent_latent:
+                raise ValueError(
+                    f"model.actor_grad={self.actor_grad} is not supported with rssm.opponent_latent (the latent "
+                    "opponent input u is sampled from a prior that depends on our state)"
+                )
 
         # Actor-critic components
         self.actor = networks.MLPHead(config.actor, self.rssm.feat_size)
@@ -144,7 +285,7 @@ class Dreamer(nn.Module):
                 shapes,
             )
             recon = self._loss_scales.pop("recon")
-            self._loss_scales.update({k: recon for k in self.decoder.all_keys})
+            self._loss_scales.update({_recon_name(k): recon for k in self.decoder.all_keys})
             modules.update({"decoder": self.decoder})
         elif self.rep_loss == "r2dreamer" or self.rep_loss == "infonce":
             # add projector for latent to embedding
@@ -183,6 +324,24 @@ class Dreamer(nn.Module):
                 "ema_encoder": self._ema_encoder,
                 "ema_obs_proj": self._ema_obs_proj,
             })
+        # Visualisation decoder for decoder-free objectives (model.viz_decoder): the usual
+        # image decoder, trained on a DETACHED copy of the posterior state, so it gives
+        # open-loop videos and pixel probes without shaping the representation.
+        self._viz_decoder = bool(getattr(config, "viz_decoder", False)) and self.rep_loss != "dreamer"
+        if self._viz_decoder:
+            self.decoder = networks.MultiDecoder(config.decoder, self.rssm._deter, self.rssm.flat_stoch, shapes)
+            recon = float(self._loss_scales.get("recon", 1.0))
+            self._loss_scales.update({_recon_name(k): recon for k in self.decoder.all_keys})
+            modules.update({"decoder": self.decoder})
+        if self._imag_opp_world == "shared":
+            # The opponent reads the decoded state, so every key it encodes must be a decoded vector.
+            if self.encoder.cnn_shapes:
+                raise ValueError("model.imag_opponent_world 'shared' supports state input only (no image keys in the encoder)")
+            if self.rep_loss != "dreamer":
+                raise ValueError("model.imag_opponent_world 'shared' needs the state decoder (rep_loss 'dreamer')")
+            missing = sorted(set(self.encoder.mlp_shapes) - set(self.decoder.mlp_shapes))
+            if missing:
+                raise ValueError(f"model.imag_opponent_world 'shared': encoder keys {missing} are not decoded")
         # count number of parameters in each module
         for key, module in modules.items():
             if isinstance(module, nn.Parameter):
@@ -208,7 +367,14 @@ class Dreamer(nn.Module):
             betas=(config.beta1, config.beta2),
             eps=config.eps,
         )
-        self._scaler = GradScaler()
+        # Mixed precision of the training step (model.amp_dtype): float16 (default) with GradScaler loss
+        # scaling, or bfloat16 (float32's exponent range): no scaler, so no update is skipped for an overflow.
+        _amp = str(getattr(config, "amp_dtype", "float16"))
+        _amp_dtypes = {"float16": torch.float16, "bfloat16": torch.bfloat16}
+        if _amp not in _amp_dtypes:
+            raise ValueError(f"model.amp_dtype must be 'float16' or 'bfloat16', got {_amp!r}")
+        self._amp_dtype = _amp_dtypes[_amp]
+        self._scaler = GradScaler(enabled=self._amp_dtype == torch.float16)
 
         def lr_lambda(step):
             if config.warmup:
@@ -366,19 +532,22 @@ class Dreamer(nn.Module):
             self._inference_rssm = rssm
             self._inference_actor = actor
 
-    def _sync_inference_copies(self):
+    def _sync_inference_copies(self, include_decoder=False):
         """Sync inference copies from trainable modules after optimizer step.
 
         Single GPU: frozen copies share .data, always up to date — no-op.
         Multi-GPU: load_state_dict on the uncompiled originals; compiled
         graphs share the same parameter tensors and pick up updates automatically.
+        The decoder copy is only used by video_pred, which syncs it itself
+        (``include_decoder=True``); copying it after every update cost a
+        128x128 decoder transfer per environment step.
         """
         if not self.multi_gpu:
             return
         self._inference_encoder_orig.load_state_dict(self.encoder.state_dict())
         self._inference_rssm_orig.load_state_dict(self.rssm.state_dict())
         self._inference_actor_orig.load_state_dict(self.actor.state_dict())
-        if hasattr(self, "_inference_decoder_orig"):
+        if include_decoder and hasattr(self, "_inference_decoder_orig"):
             self._inference_decoder_orig.load_state_dict(self.decoder.state_dict())
 
     def sync_inference_if_needed(self):
@@ -473,7 +642,7 @@ class Dreamer(nn.Module):
             # GPU (~3 GiB overhead), causing OOM on 24 GiB cards.
 
             self._replicas.append(replica)
-            self._replica_scalers.append(GradScaler())
+            self._replica_scalers.append(GradScaler(enabled=self._amp_dtype == torch.float16))
 
     def to(self, *args, **kwargs):
         super().to(*args, **kwargs)
@@ -496,35 +665,115 @@ class Dreamer(nn.Module):
             state["deter"],
             state["prev_action"],
         )
+        aligned = self.opponent_separation and self.aligned_opponent_action
+        if aligned and "opponent_action" in obs.keys():
+            # obs carries o_{t-1}, the opponent command executed together with
+            # our previous action a_{t-1}: both produced this observation.
+            opp_prev = obs["opponent_action"].to(device=prev_action.device, dtype=prev_action.dtype)
+            flag = getattr(self, "opponent_flag", False)
+            prev_action = torch.cat(
+                [prev_action[..., : self.act_dim], _opponent_input(opp_prev, _availability(obs, opp_prev), flag)], dim=-1
+            )
         # (B, S, K), (B, D)
         stoch, deter, _ = self._inference_rssm.obs_step(prev_stoch, prev_deter, prev_action, embed, obs["is_first"])
         # (B, F)
         feat = self._inference_rssm.get_feat(stoch, deter)
         action_dist = self._inference_actor(feat)
         # (B, A)
-        action = action_dist.mode if eval else action_dist.rsample()
+        noise = None
+        if eval:
+            action = action_dist.mode
+        elif self.explore_rho > 0:
+            loc, _ = dists.normal_loc_scale(action_dist)
+            prev = state["noise"] if "noise" in state.keys() else torch.randn_like(loc)
+            noise = dists.ar1_noise(prev, self.explore_rho, obs["is_first"].reshape(-1).bool())
+            action = dists.sample_with_noise(action_dist, noise)
+        else:
+            action = action_dist.rsample()
         # Build the RSSM prev_action: action dim * 2 when opponent_separation is on.
-        if self.opponent_separation:
+        if aligned:
+            # The opponent command that accompanies this action is only known
+            # after the next env step; it is filled in at the next call.
+            width = self.act_dim * 2 + int(getattr(self, "opponent_flag", False))
+            wm_action = torch.cat([action, action.new_zeros(*action.shape[:-1], width - self.act_dim)], dim=-1)
+        elif self.opponent_separation:
             opp_act = obs.get("opponent_action", torch.zeros_like(action))
-            wm_action = torch.cat([action, opp_act], dim=-1)
+            flag = getattr(self, "opponent_flag", False)
+            wm_action = torch.cat([action, _opponent_input(opp_act, _availability(obs, opp_act), flag)], dim=-1)
         else:
             wm_action = action
-        return action, TensorDict(
-            {"stoch": stoch, "deter": deter, "prev_action": wm_action},
-            batch_size=state.batch_size,
-        )
+        out = {"stoch": stoch, "deter": deter, "prev_action": wm_action}
+        if noise is not None:
+            out["noise"] = noise
+        return action, TensorDict(out, batch_size=state.batch_size)
+
+    def _opponent_input(self, opp, available):
+        return _opponent_input(opp, available, self.opponent_flag)
+
+    def _train_wm_action(self, data):
+        """World-model action for a training batch (B, T, A): own command plus, with opponent
+        separation, the opponent command; whole windows masked with p = opponent_dropout."""
+        own, opp = data["action"], data["opponent_action"]
+        if self.opponent_dropout_p > 0:
+            keep = (torch.rand(opp.shape[0], 1, 1, device=opp.device) >= self.opponent_dropout_p).to(opp.dtype)
+            keep = keep.expand(*opp.shape[:-1], 1)
+        else:
+            keep = torch.ones(*opp.shape[:-1], 1, dtype=opp.dtype, device=opp.device)
+        return torch.cat([own, self._opponent_input(opp, keep)], dim=-1)
+
+    def _with_known_flag(self, rssm, prev):
+        """Append availability 1 when ``rssm`` (e.g. an opponent copy) has an availability input."""
+        if rssm._act_dim == prev.shape[-1] + 1:
+            return torch.cat([prev, prev.new_ones(*prev.shape[:-1], 1)], dim=-1)
+        return prev
 
     @torch.no_grad()
     def get_initial_state(self, B):
         stoch, deter = self._inference_rssm.initial(B)
-        wm_act_dim = self.act_dim * 2 if self.opponent_separation else self.act_dim
-        prev_action = torch.zeros(B, wm_act_dim, dtype=torch.float32, device=self.sim_device)
+        prev_action = torch.zeros(B, self.wm_act_dim, dtype=torch.float32, device=self.sim_device)
         action = torch.zeros(B, self.act_dim, dtype=torch.float32, device=self.sim_device)
         return TensorDict(
             {"stoch": stoch, "deter": deter, "prev_action": prev_action, "action": action}, batch_size=(B,)
         )
 
-    def set_imag_opponent_networks(self, opp_rssm, opp_actor):
+    def set_imag_opponent_view(self, view):
+        """Seat map for ``model.imag_opponent_world`` "shared": ``{key: (index, sign)}``.
+
+        The opponent's observation of key ``key`` is ``own[..., index] * sign``, where ``own`` is
+        our decoded state (same units as the stored observations): a signed permutation, e.g.
+        swap the two pegs and negate everything for a 180-degree seat rotation. ``index`` must be
+        a permutation of the key's dimensions and ``sign`` +-1 per dimension; the keys must be
+        the vector keys the encoder reads.
+        """
+        if set(view) != set(self.encoder.mlp_shapes):
+            raise ValueError(f"set_imag_opponent_view: keys {sorted(view)} != encoder keys {sorted(self.encoder.mlp_shapes)}")
+        out = {}
+        for key, (index, sign) in view.items():
+            shape = self.encoder.mlp_shapes[key]
+            if len(shape) != 1:
+                raise ValueError(f"set_imag_opponent_view: {key} must be a 1-D vector, shape {shape}")
+            dim = int(shape[0])
+            index = torch.as_tensor(list(index), dtype=torch.long)
+            sign = torch.as_tensor(list(sign), dtype=torch.float32)
+            if sorted(index.tolist()) != list(range(dim)):
+                raise ValueError(f"set_imag_opponent_view: index of {key} must be a permutation of 0..{dim - 1}")
+            if sign.shape != (dim,) or not bool(torch.all(sign.abs() == 1.0)):
+                raise ValueError(f"set_imag_opponent_view: sign of {key} must be {dim} values of +1 or -1")
+            out[key] = (index.to(self.train_device), sign.to(self.train_device))
+        self._imag_opp_view = out
+
+    def _opponent_view(self, decoded):
+        """Opponent's observation dict from our decoded state (``decoder`` output dists)."""
+        return {key: decoded[key].mode()[..., index] * sign for key, (index, sign) in self._imag_opp_view.items()}
+
+    def _check_shared_world(self, decoder, imag_opp_encoder):
+        """What a "shared" imagination rollout needs (raised at imagination, not at construction)."""
+        if decoder is None or imag_opp_encoder is None:
+            raise RuntimeError("imag_opponent_world 'shared' needs our state decoder and the opponent encoder (option A)")
+        if self._imag_opp_view is None:
+            raise RuntimeError("imag_opponent_world 'shared': no seat map installed (call set_imag_opponent_view)")
+
+    def set_imag_opponent_networks(self, opp_rssm, opp_actor, opp_encoder=None):
         """Set frozen opponent RSSM and actor for ``"selfplay"`` imagination.
 
         Single GPU: receives the same module instances owned by
@@ -546,9 +795,16 @@ class Dreamer(nn.Module):
             # Keep references to the sim-device originals for syncing.
             self._imag_opp_rssm_src = opp_rssm
             self._imag_opp_actor_src = opp_actor
+            if opp_encoder is not None and self._opp_recompute:
+                self._imag_opp_encoder = copy.deepcopy(opp_encoder).to(self.train_device).eval()
+                for p in self._imag_opp_encoder.parameters():
+                    p.requires_grad_(False)
+                self._imag_opp_encoder_src = opp_encoder
         else:
             self._imag_opp_rssm = opp_rssm
             self._imag_opp_actor = opp_actor
+            if opp_encoder is not None and self._opp_recompute:
+                self._imag_opp_encoder = opp_encoder
 
         # Create opponent copies on existing data-parallel replicas.
         # Replicas may have been created by to() before this method was called,
@@ -584,6 +840,8 @@ class Dreamer(nn.Module):
             return
         self._imag_opp_rssm.load_state_dict(self._imag_opp_rssm_src.state_dict())
         self._imag_opp_actor.load_state_dict(self._imag_opp_actor_src.state_dict())
+        if getattr(self, "_imag_opp_encoder_src", None) is not None:
+            self._imag_opp_encoder.load_state_dict(self._imag_opp_encoder_src.state_dict())
         self._broadcast_opponent_to_replicas()
 
     def _broadcast_params(self):
@@ -654,6 +912,8 @@ class Dreamer(nn.Module):
         # Unscale each replica's gradients with its own scaler and track inf.
         replica_found_inf = False
         for replica, scaler in zip(self._replicas, self._replica_scalers):
+            if not scaler.is_enabled():  # bfloat16: gradients are not scaled
+                continue
             params = []
             for name in trainable_names:
                 params.extend(replica["orig"][name].parameters())
@@ -696,6 +956,7 @@ class Dreamer(nn.Module):
             data = {k: v.to(self.sim_device) for k, v in data.items()}
             initial = tuple(v.to(self.sim_device) for v in initial)
             p_data = self.preprocess(data)
+            self._sync_inference_copies(include_decoder=True)
             return self._video_pred(
                 p_data, initial,
                 encoder=self._inference_encoder_orig,
@@ -707,8 +968,8 @@ class Dreamer(nn.Module):
 
     def _video_pred(self, data, initial, encoder=None, rssm=None, decoder=None):
         """Video prediction utility."""
-        if self.rep_loss != "dreamer":
-            raise NotImplementedError("video_pred requires decoder and is only supported when rep_loss == 'dreamer'.")
+        if self.rep_loss != "dreamer" and not getattr(self, "_viz_decoder", False):
+            raise NotImplementedError("video_pred needs a decoder: rep_loss 'dreamer' or model.viz_decoder=true.")
 
         encoder = encoder or self.encoder
         rssm = rssm or self.rssm
@@ -724,33 +985,31 @@ class Dreamer(nn.Module):
 
         # Build world-model action for video prediction.
         if self.opponent_separation and "opponent_action" in data.keys():
-            wm_action = torch.cat([data["action"], data["opponent_action"]], dim=-1)
+            opp = data["opponent_action"]
+            wm_action = torch.cat([data["action"], self._opponent_input(opp, torch.ones_like(opp[..., :1]))], dim=-1)
         else:
             wm_action = data["action"]
 
         T = wm_action.shape[1]
         context_len = min(5, T)
-
-        post_stoch, post_deter, _ = rssm.observe(
-            embed[:, :context_len],
-            wm_action[:, :context_len],
-            initial,
-            data["is_first"][:, :context_len],
-        )
-        recon = decoder(post_stoch, post_deter)["image"].mode()
-
-        if T > context_len:
-            init_stoch, init_deter = post_stoch[:, -1], post_deter[:, -1]
-            open_action = wm_action[:, context_len:]
-            prior_stoch, prior_deter = rssm.imagine_with_action(
-                init_stoch,
-                init_deter,
-                open_action,
-            )
-            openl = decoder(prior_stoch, prior_deter)["image"].mode()
-            model = torch.cat([recon[:, :context_len], openl], 1)
-        else:
-            model = recon[:, :context_len]
+        # Posterior for the first `context_len` frames of every episode segment in
+        # the window, open-loop prior otherwise. Replay windows may cross episode
+        # boundaries (is_first mid-window); without restarting the context there,
+        # the imagination would keep the previous episode's scene while the truth
+        # row shows the new one.
+        is_first = data["is_first"].reshape(wm_action.shape[0], T).bool()
+        observe = video_context_mask(is_first, context_len)  # (B, T)
+        stoch, deter = initial
+        stochs, deters = [], []
+        for t in range(T):
+            post_s, post_d, _ = rssm.obs_step(stoch, deter, wm_action[:, t], embed[:, t], is_first[:, t])
+            prior_s, prior_d = rssm.img_step(stoch, deter, wm_action[:, t])
+            obs_t = observe[:, t]
+            stoch = torch.where(obs_t.view(-1, *([1] * (post_s.dim() - 1))), post_s, prior_s)
+            deter = torch.where(obs_t.view(-1, *([1] * (post_d.dim() - 1))), post_d, prior_d)
+            stochs.append(stoch)
+            deters.append(deter)
+        model = decoder(torch.stack(stochs, 1), torch.stack(deters, 1))["image"].mode()
 
         truth = data["image"][:, : model.shape[1]]
         error = (model - truth + 1.0) / 2.0
@@ -804,6 +1063,39 @@ class Dreamer(nn.Module):
                 )
             self._compiled = True
 
+        # Diagnostics only (2026-10-08, compile-speed): KLASK_DYNAMO_REPORT=N prints torch._dynamo's
+        # graph-break and graph counters at update N; KLASK_PROFILE_UPDATE=N profiles updates N..N+2.
+        self._diag_calls = getattr(self, "_diag_calls", 0) + 1
+        _diag_report = int(os.environ.get("KLASK_DYNAMO_REPORT", "0") or 0)
+        _diag_prof = int(os.environ.get("KLASK_PROFILE_UPDATE", "0") or 0)
+        if _diag_report and self._diag_calls == _diag_report:
+            from torch._dynamo.utils import counters as _dc
+            print("[dynamo] graph_break:", {k: dict(v) for k, v in _dc.items() if "break" in k}, flush=True)
+            print("[dynamo] stats:", dict(_dc["stats"]), flush=True)
+            print("[dynamo] all counter groups:", {k: sum(v.values()) for k, v in _dc.items()}, flush=True)
+        if _diag_prof and self._diag_calls == _diag_prof:
+            self._diag_profiler = torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+                with_stack=os.environ.get("KLASK_PROFILE_STACKS", "0") == "1", record_shapes=True)
+            self._diag_profiler.__enter__()
+        if _diag_prof and self._diag_calls == _diag_prof + 3 and getattr(self, "_diag_profiler", None) is not None:
+            torch.cuda.synchronize()
+            self._diag_profiler.__exit__(None, None, None)
+            ka = self._diag_profiler.key_averages()
+            print("[profile] top by CUDA time:\n" + ka.table(sort_by="cuda_time_total", row_limit=25), flush=True)
+            print("[profile] top by CPU time:\n" + ka.table(sort_by="cpu_time_total", row_limit=25), flush=True)
+            if os.environ.get("KLASK_PROFILE_STACKS", "0") == "1":
+                ks = self._diag_profiler.key_averages(group_by_stack_n=8)
+                rows = sorted((e for e in ks if e.key in ("aten::copy_", "aten::clone", "aten::to", "aten::_to_copy", "aten::item")),
+                              key=lambda e: -e.device_time_total)[:25]
+                for e in rows:
+                    print(f"[profile-stack] {e.key} calls {e.count} cuda {e.device_time_total / 1e3:.1f} ms cpu {e.cpu_time_total / 1e3:.1f} ms shapes {e.input_shapes[:2] if e.input_shapes else ''}", flush=True)
+                    for frame in (e.stack or [])[:8]:
+                        print(f"[profile-stack]     {frame}", flush=True)
+            n_kernels = sum(e.count for e in ka if e.device_type == torch.autograd.DeviceType.CUDA)
+            print(f"[profile] CUDA kernel launches over 3 updates: {n_kernels}", flush=True)
+            self._diag_profiler = None
+
         _timer = PerfTimer()
         _t0 = time.perf_counter()
 
@@ -824,6 +1116,12 @@ class Dreamer(nn.Module):
         self._update_slow_target()
         if self.rep_loss == "dreamerpro":
             self.ema_update()
+        if self._opp_recompute and self._imag_opp_encoder is not None:
+            # Option A: the active imagination opponent re-reads every sampled
+            # window from its own seat, so all rows get valid opponent starts.
+            _timer.start("opp_recompute")
+            self._recompute_opponent_latents(p_data)
+            _timer.stop("opp_recompute")
 
         B = p_data.shape[0]
         mbs = self.micro_batch_size
@@ -833,6 +1131,7 @@ class Dreamer(nn.Module):
         # Collect posteriors from each micro-batch for buffer update
         all_stoch = []
         all_deter = []
+        all_prio = []
         mets = {}
 
         if not self.data_parallel:
@@ -845,12 +1144,15 @@ class Dreamer(nn.Module):
                 micro_opp_initial = None
                 if opp_initial is not None:
                     micro_opp_initial = (opp_initial[0][s:e], opp_initial[1][s:e])
-                with autocast(device_type=self.train_device.type, dtype=torch.float16):
-                    (stoch, deter), mets = self._cal_grad(
+                with autocast(device_type=self.train_device.type, dtype=self._amp_dtype):
+                    (stoch, deter), mets, prio = self._cal_grad(
                         micro_data, micro_initial, loss_scale, opp_initial=micro_opp_initial
                     )
                 all_stoch.append(stoch)
                 all_deter.append(deter)
+                # Clone right away: with CUDA-graph compilation the next micro-batch
+                # would overwrite the output buffer.
+                all_prio.append(prio.clone())
         else:
             # --- Multi-GPU: two-sync parallel dispatch ---
             # All GPUs run Part A (world model + imagination) in parallel,
@@ -927,7 +1229,7 @@ class Dreamer(nn.Module):
                 micro_opp = None
                 if opp_initial is not None:
                     micro_opp = (opp_initial[0][s:e], opp_initial[1][s:e])
-                with autocast(device_type=self.train_device.type, dtype=torch.float16):
+                with autocast(device_type=self.train_device.type, dtype=self._amp_dtype):
                     ret, intermediates, losses, part_mets = self._forward_world_model(
                         modules=_primary_modules,
                         frozen=_primary_frozen,
@@ -946,7 +1248,7 @@ class Dreamer(nn.Module):
                 torch.cuda.nvtx.range_push(f"part_a_replica_{ri}")
                 _wm_fn = self._forward_wm_per_replica[ri] if hasattr(self, "_forward_wm_per_replica") else self._forward_world_model
                 for i, micro_data, micro_initial, micro_opp in batches:
-                    with autocast(device_type=dev.type, dtype=torch.float16):
+                    with autocast(device_type=dev.type, dtype=self._amp_dtype):
                         ret, intermediates, losses, part_mets = _wm_fn(
                             modules={
                                 "encoder": replica["encoder"],
@@ -996,7 +1298,7 @@ class Dreamer(nn.Module):
             # Primary GPU Part B
             torch.cuda.nvtx.range_push("part_b_primary")
             for i, ret, intermediates, losses, part_mets in part_a_results_primary:
-                with autocast(device_type=self.train_device.type, dtype=torch.float16):
+                with autocast(device_type=self.train_device.type, dtype=self._amp_dtype):
                     (stoch, deter), mets = self._forward_actor_critic_and_backward(
                         modules=_primary_modules,
                         frozen=_primary_frozen,
@@ -1019,7 +1321,7 @@ class Dreamer(nn.Module):
                 dev = replica["device"]
                 _ac_fn = self._forward_ac_per_replica[ri] if hasattr(self, "_forward_ac_per_replica") else self._forward_actor_critic_and_backward
                 torch.cuda.nvtx.range_push(f"part_b_replica_{ri}")
-                with autocast(device_type=dev.type, dtype=torch.float16):
+                with autocast(device_type=dev.type, dtype=self._amp_dtype):
                     (stoch, deter), mets = _ac_fn(
                         modules={
                             "encoder": replica["encoder"],
@@ -1133,7 +1435,64 @@ class Dreamer(nn.Module):
         all_deter = torch.cat(all_deter, dim=0)
         orig_B = getattr(replay_buffer, "_original_batch_size", all_stoch.shape[0])
         replay_buffer.update(index, all_stoch[:orig_B].detach(), all_deter[:orig_B].detach())
+        # Sequence-level priorities: score the sampled sequences with the errors of
+        # this update (original and mirrored rows of a sequence are pooled).
+        if all_prio and hasattr(replay_buffer, "update_priorities"):
+            mets.update(replay_buffer.update_priorities(index, torch.cat(all_prio, dim=0)))
         return mets
+
+    @torch.no_grad()
+    def _recompute_opponent_latents(self, p_data, chunk=10):
+        """Option A: the active opponent's posterior over the sampled windows.
+
+        Runs the imagination opponent's own encoder and RSSM (no gradient) on the
+        opponent's view of every row: its image (``opponent_image``; absent in state-based
+        runs) and its state (``opponent``), and its previous action
+        ``[opponent_action, action]``, starting from the zero state. Writes
+        ``opp_stoch``/``opp_deter`` (B, T, ...) into ``p_data``, which the selfplay
+        imagination uses as opponent start states. With trajectory mirroring the keys
+        of mirrored rows are already swapped, so the same code serves both halves.
+        """
+        is_first = p_data["is_first"].clone()
+        is_first[:, 0] = True
+        opponent = p_data["opponent"] if "opponent" in p_data.keys() else None
+        prev = self._with_known_flag(self._imag_opp_rssm, torch.cat([p_data["opponent_action"], p_data["action"]], dim=-1))
+        image = p_data["opponent_image"] if "opponent_image" in p_data.keys() else None
+        args = (image, opponent, prev, is_first, chunk)
+        fn = self._opp_observe
+        if self._compile and self._opp_observe_compiled is not False:
+            # Compiled: a few large kernels instead of thousands of small launches,
+            # which also stalled the other process sharing the GPU in the crossed layout.
+            if self._opp_observe_compiled is None:
+                print(f"Compiling the option-A opponent recompute with torch.compile(mode={self._compile_mode!r})...")
+                self._opp_observe_compiled = torch.compile(self._opp_observe, mode=self._compile_mode)
+            fn = self._opp_observe_compiled
+        try:
+            st, de = fn(*args)
+        except Exception as exc:  # never let the optimisation stop a long run
+            if fn is self._opp_observe:
+                raise
+            print(f"Option A: compiled recompute failed ({type(exc).__name__}: {exc}); using eager from now on")
+            self._opp_observe_compiled = False
+            st, de = self._opp_observe(*args)
+        p_data["opp_stoch"] = st.float()
+        p_data["opp_deter"] = de.float()
+
+    def _opp_observe(self, image, opponent, prev, is_first, chunk):
+        """Encoder (in chunks) + posterior filter of the imagination opponent."""
+        enc, opp_rssm = self._imag_opp_encoder, self._imag_opp_rssm
+        B = (image if image is not None else opponent).shape[0]
+        with autocast(device_type=self.train_device.type, dtype=self._amp_dtype):
+            # Encode in chunks (CNN activations of all B*T frames would not fit),
+            # then filter all rows at once: the 64 sequential RSSM steps dominate.
+            embeds = []
+            for s in range(0, B, chunk):
+                view = {} if image is None else {"image": to_f32(image[s : s + chunk]) / 255.0}
+                if opponent is not None:
+                    view["policy"] = opponent[s : s + chunk]
+                embeds.append(enc(view))
+            st, de, _ = opp_rssm.observe(torch.cat(embeds, 0), prev, opp_rssm.initial(B), is_first)
+        return st, de
 
     def _cal_grad(self, data, initial, loss_scale=1.0, opp_initial=None):
         """Backward pass on primary GPU using self's modules."""
@@ -1160,6 +1519,7 @@ class Dreamer(nn.Module):
             opp_modules={
                 "rssm": self._imag_opp_rssm,
                 "actor": self._imag_opp_actor,
+                "encoder": self._imag_opp_encoder,  # "shared" imagination world only
             },
             scaler=self._scaler,
             data=data,
@@ -1251,6 +1611,7 @@ class Dreamer(nn.Module):
         frozen_slow_value = frozen["slow_value"]
         imag_opp_rssm = opp_modules.get("rssm")
         imag_opp_actor = opp_modules.get("actor")
+        imag_opp_encoder = opp_modules.get("encoder")
         dev = data.device if hasattr(data, "device") else next(encoder.parameters()).device
 
         # data: dict of (B, T, *), initial: (stoch: (B, S, K), deter: (B, D))
@@ -1263,14 +1624,35 @@ class Dreamer(nn.Module):
         embed = encoder(data)
         # Build world-model action: 4D (player + opponent) when opponent_separation is on.
         if self.opponent_separation:
-            wm_action = torch.cat([data["action"], data["opponent_action"]], dim=-1)  # (B, T, 4)
+            wm_action = self._train_wm_action(data)  # (B, T, 4 or 5)
         else:
             wm_action = data["action"]  # (B, T, 2)
         # (B, T, S, K), (B, T, D), (B, T, S, K)
-        post_stoch, post_deter, post_logit = _rssm.observe(embed, wm_action, initial, data["is_first"])
+        if self.opponent_latent:
+            post_stoch, post_deter, post_logit, u_aux = _rssm.observe(
+                embed, wm_action, initial, data["is_first"], aux=True
+            )
+        else:
+            post_stoch, post_deter, post_logit = _rssm.observe(embed, wm_action, initial, data["is_first"])
         # (B, T, S, K)
         _, prior_logit = _rssm.prior(post_deter)
-        dyn_loss, rep_loss = _rssm.kl_loss(post_logit, prior_logit, self.kl_free)
+        if self.opponent_latent:
+            # Opponent latent: no transition input at episode starts.
+            u_mask = 1.0 - to_f32(data["is_first"]).reshape(B, T)
+            dyn_loss, rep_loss, u_dyn, u_rep, u_kl = _rssm.kl_loss_joint(
+                post_logit, prior_logit, u_aux["u_post"], u_aux["u_prior"], u_mask, self.kl_free
+            )
+            losses["u_dyn"] = torch.mean(u_dyn)
+            losses["u_rep"] = torch.mean(u_rep)
+            metrics["u_kl"] = torch.sum(u_kl) / torch.clamp(torch.sum(u_mask), min=1.0)
+            metrics["s_kl"] = torch.mean(rep_loss.detach())
+            u_post_probs = torch.softmax(u_aux["u_post"].float(), -1)  # (B, T, G, C)
+            metrics["u_post_entropy"] = torch.mean(-(u_post_probs * torch.log(u_post_probs + 1e-8)).sum(-1))
+            # Class usage over the batch: exp(entropy of the mean posterior), max = classes.
+            u_marg = u_post_probs.reshape(-1, *u_post_probs.shape[-2:]).mean(0)
+            metrics["u_perplexity"] = torch.mean(torch.exp(-(u_marg * torch.log(u_marg + 1e-8)).sum(-1)))
+        else:
+            dyn_loss, rep_loss = _rssm.kl_loss(post_logit, prior_logit, self.kl_free)
         losses["dyn"] = torch.mean(dyn_loss)
         losses["rep"] = torch.mean(rep_loss)
         # === Representation / auxiliary losses ===
@@ -1278,7 +1660,8 @@ class Dreamer(nn.Module):
         feat = _rssm.get_feat(post_stoch, post_deter)
         if self.rep_loss == "dreamer":
             recon_losses = {
-                key: torch.mean(-dist.log_prob(data[key])) for key, dist in decoder(post_stoch, post_deter).items()
+                _recon_name(key): torch.mean(-dist.log_prob(data[key]))
+                for key, dist in decoder(post_stoch, post_deter).items()
             }
             losses.update(recon_losses)
         elif self.rep_loss == "r2dreamer":
@@ -1294,8 +1677,9 @@ class Dreamer(nn.Module):
 
             c = torch.mm(x1_norm.T, x2_norm) / (B * T)
             invariance_loss = (torch.diagonal(c) - 1.0).pow(2).sum()
-            off_diag_mask = ~torch.eye(x1.shape[-1], dtype=torch.bool, device=x1.device)
-            redundancy_loss = c[off_diag_mask].pow(2).sum()
+            # Sum of squared off-diagonal entries, without materialising a boolean mask
+            # over the (E x E) matrix (E = 8192 at 128 px): total minus diagonal.
+            redundancy_loss = c.pow(2).sum() - torch.diagonal(c).pow(2).sum()
             losses["barlow"] = invariance_loss + self.barlow_lambd * redundancy_loss
         elif self.rep_loss == "infonce":
             # Contrastive (InfoNCE) objective between projected latent features and encoder embeddings.
@@ -1326,9 +1710,19 @@ class Dreamer(nn.Module):
             losses.update(proto_losses)
         else:
             raise NotImplementedError
+        if self._viz_decoder:
+            # Visualisation decoder: trained on a detached state, so no gradient reaches
+            # the encoder or the RSSM; it only provides videos and pixel probes.
+            # Trained on the first `viz_decoder_batch` rows only (0 = all) to save compute.
+            nv = min(self._viz_decoder_batch or B, B)
+            losses.update({
+                _recon_name(key): torch.mean(-dist.log_prob(data[key][:nv]))
+                for key, dist in decoder(post_stoch[:nv].detach(), post_deter[:nv].detach()).items()
+            })
 
         # reward and continue
-        losses["rew"] = torch.mean(-reward(feat).log_prob(to_f32(data["reward"])))
+        rew_nll = -reward(feat).log_prob(to_f32(data["reward"]))  # (B, T)
+        losses["rew"] = torch.mean(rew_nll)
         cont_target = 1.0 - to_f32(data["is_terminal"])
         losses["con"] = torch.mean(-cont(feat).log_prob(cont_target))
         # log
@@ -1342,88 +1736,93 @@ class Dreamer(nn.Module):
             post_deter.reshape(-1, *post_deter.shape[2:]).detach(),
         )
         # Opponent RSSM start for "selfplay" imagination mode.
-        opp_start = None
-        if self.opponent_separation and self._imag_opponent == "selfplay":
-            if "opp_stoch" in data:
-                # Per-timestep opponent states from buffer: (B, T, ...) -> (B*T, ...)
-                opp_start = (
-                    data["opp_stoch"].reshape(-1, *data["opp_stoch"].shape[2:]).detach(),
-                    data["opp_deter"].reshape(-1, *data["opp_deter"].shape[2:]).detach(),
-                )
-        # (B, T, ...) -> (B*T, ...)
-        imag_feat, imag_action = self._imagine_with_modules(
-            start, self.imag_horizon + 1,
-            frozen_rssm=frozen_rssm,
-            frozen_actor=frozen_actor,
-            imag_opp_rssm=imag_opp_rssm,
-            imag_opp_actor=imag_opp_actor,
-            opp_start=opp_start,
-        )
-        imag_feat, imag_action = imag_feat.detach(), imag_action.detach()
-
-        # (B*T, T_imag, 1)
-        imag_reward = frozen_reward(imag_feat).mode()
-        # (B*T, T_imag, 1)  probability of continuation
-        imag_cont = frozen_cont(imag_feat).mean
-        # (B*T, T_imag, 1)
-        imag_value = frozen_value(imag_feat).mode()
-        imag_slow_value = frozen_slow_value(imag_feat).mode()
-        disc = 1 - 1 / self.horizon
-        # (B*T, T_imag, 1)
-        weight = torch.cumprod(imag_cont * disc, dim=1)
-        last = torch.zeros_like(imag_cont)
-        term = 1 - imag_cont
-        ret = self._lambda_return(
-            last, term, imag_reward, imag_value, imag_value, disc, self.lamb
-        )  # (B*T, T_imag-1, 1)
-        # Decision 5: use pre-computed return_ema state or compute on primary.
-        if ret_norm_state is not None:
-            ret_offset, ret_scale = ret_norm_state
+        opp_start = self._selfplay_opp_start(data)
+        if self.actor_grad != "reinforce":
+            # model.actor_grad dynamics | mix: differentiable imagination (dynamics backpropagation);
+            # returns the detached imagined lambda return (bootstrap of the replay value targets).
+            ret = self._actor_critic_dynbp(
+                start, opp_start, actor=actor, value=value, frozen=frozen,
+                imag_opp_rssm=imag_opp_rssm, imag_opp_actor=imag_opp_actor,
+                ret_norm_state=ret_norm_state, losses=losses, metrics=metrics,
+                decoder=decoder, imag_opp_encoder=imag_opp_encoder,
+            )
         else:
-            ret_offset, ret_scale = self.return_ema(ret)
-        # (B*T, T_imag-1, 1)
-        adv = (ret - imag_value[:, :-1]) / ret_scale
+            # (B, T, ...) -> (B*T, ...)
+            imag_feat, imag_action = self._imagine_with_modules(
+                start, self.imag_horizon + 1,
+                frozen_rssm=frozen_rssm,
+                frozen_actor=frozen_actor,
+                imag_opp_rssm=imag_opp_rssm,
+                imag_opp_actor=imag_opp_actor,
+                opp_start=opp_start,
+                decoder=decoder,
+                imag_opp_encoder=imag_opp_encoder,
+            )
+            imag_feat, imag_action = imag_feat.detach(), imag_action.detach()
 
-        policy = actor(imag_feat)
-        # (B*T, T_imag-1, 1)
-        logpi = policy.log_prob(imag_action)[:, :-1].unsqueeze(-1)
-        entropy = policy.entropy()[:, :-1].unsqueeze(-1)
-        losses["policy"] = torch.mean(weight[:, :-1].detach() * -(logpi * adv.detach() + self.act_entropy * entropy))
-        # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
-        mu = policy.mean
-        mu_diff = mu[:, 1:] - mu[:, :-1]
-        smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
-        losses["smoothness"] = torch.mean(weight[:, :-1].detach() * smoothness)
+            # (B*T, T_imag, 1)
+            imag_reward = frozen_reward(imag_feat).mode()
+            # (B*T, T_imag, 1)  probability of continuation
+            imag_cont = frozen_cont(imag_feat).mean
+            # (B*T, T_imag, 1)
+            imag_value = frozen_value(imag_feat).mode()
+            imag_slow_value = frozen_slow_value(imag_feat).mode()
+            disc = 1 - 1 / self.horizon
+            # (B*T, T_imag, 1)
+            weight = torch.cumprod(imag_cont * disc, dim=1)
+            last = torch.zeros_like(imag_cont)
+            term = 1 - imag_cont
+            ret = self._lambda_return(
+                last, term, imag_reward, imag_value, imag_value, disc, self.lamb
+            )  # (B*T, T_imag-1, 1)
+            # Decision 5: use pre-computed return_ema state or compute on primary.
+            if ret_norm_state is not None:
+                ret_offset, ret_scale = ret_norm_state
+            else:
+                ret_offset, ret_scale = self.return_ema(ret)
+            # (B*T, T_imag-1, 1)
+            adv = (ret - imag_value[:, :-1]) / ret_scale
 
-        imag_value_dist = value(imag_feat)
-        # (B*T, T_imag, 1)
-        tar_padded = torch.cat([ret, 0 * ret[:, -1:]], 1)
-        losses["value"] = torch.mean(
-            weight[:, :-1].detach()
-            * (-imag_value_dist.log_prob(tar_padded.detach()) - imag_value_dist.log_prob(imag_slow_value.detach()))[
-                :, :-1
-            ].unsqueeze(-1)
-        )
-        # log
-        ret_normed = (ret - ret_offset) / ret_scale
-        metrics["ret"] = torch.mean(ret_normed)
-        if ret_norm_state is not None:
-            metrics["ret_005"] = ret_norm_state[0]
-            metrics["ret_095"] = ret_norm_state[1]
-        else:
-            metrics["ret_005"] = self.return_ema.ema_vals[0]
-            metrics["ret_095"] = self.return_ema.ema_vals[1]
-        metrics["adv"] = torch.mean(adv)
-        metrics["adv_std"] = torch.std(adv)
-        metrics["con"] = torch.mean(imag_cont)
-        metrics["rew"] = torch.mean(imag_reward)
-        metrics["val"] = torch.mean(imag_value)
-        metrics["tar"] = torch.mean(ret)
-        metrics["slowval"] = torch.mean(imag_slow_value)
-        metrics["weight"] = torch.mean(weight)
-        metrics["action_entropy"] = torch.mean(entropy)
-        metrics["action_mean_delta_l2"] = torch.mean(smoothness)
-        metrics.update(tools.tensorstats(imag_action, "action"))
+            policy = actor(imag_feat)
+            # (B*T, T_imag-1, 1)
+            logpi = policy.log_prob(imag_action)[:, :-1].unsqueeze(-1)
+            entropy = policy.entropy()[:, :-1].unsqueeze(-1)
+            losses["policy"] = torch.mean(weight[:, :-1].detach() * -(logpi * adv.detach() + self.act_entropy * entropy))
+            # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
+            mu = policy.mean
+            mu_diff = mu[:, 1:] - mu[:, :-1]
+            smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
+            losses["smoothness"] = torch.mean(weight[:, :-1].detach() * smoothness)
+
+            imag_value_dist = value(imag_feat)
+            # (B*T, T_imag, 1)
+            tar_padded = torch.cat([ret, 0 * ret[:, -1:]], 1)
+            losses["value"] = torch.mean(
+                weight[:, :-1].detach()
+                * (-imag_value_dist.log_prob(tar_padded.detach()) - imag_value_dist.log_prob(imag_slow_value.detach()))[
+                    :, :-1
+                ].unsqueeze(-1)
+            )
+            # log
+            ret_normed = (ret - ret_offset) / ret_scale
+            metrics["ret"] = torch.mean(ret_normed)
+            if ret_norm_state is not None:
+                metrics["ret_005"] = ret_norm_state[0]
+                metrics["ret_095"] = ret_norm_state[1]
+            else:
+                metrics["ret_005"] = self.return_ema.ema_vals[0]
+                metrics["ret_095"] = self.return_ema.ema_vals[1]
+            metrics["adv"] = torch.mean(adv)
+            metrics["adv_std"] = torch.std(adv)
+            metrics["con"] = torch.mean(imag_cont)
+            metrics["rew"] = torch.mean(imag_reward)
+            metrics["val"] = torch.mean(imag_value)
+            metrics["tar"] = torch.mean(ret)
+            metrics["slowval"] = torch.mean(imag_slow_value)
+            metrics["weight"] = torch.mean(weight)
+            metrics["action_entropy"] = torch.mean(entropy)
+            metrics["action_mean_delta_l2"] = torch.mean(smoothness)
+            metrics.update(tools.tensorstats(imag_action, "action"))
 
         # === Replay-based value learning (keep gradients through world model) ===
         last, term, reward_data = (
@@ -1452,13 +1851,18 @@ class Dreamer(nn.Module):
         metrics.update(tools.tensorstats(ret, "ret_replay"))
         metrics.update(tools.tensorstats(value_replay, "value_replay"))
         metrics.update(tools.tensorstats(slow_value_replay, "slow_value_replay"))
+        # Sequence-priority statistics (detached): per row max/sum/count of the
+        # per-step reward loss and of |G_t - V_t|, burn-in steps excluded.
+        prio_stats = self._sequence_error_stats(
+            rew_nll.detach(), (ret - value_replay[:, :-1]).abs().squeeze(-1).detach(), last, data["is_first"]
+        )
 
         total_loss = sum([v * self._loss_scales[k] for k, v in losses.items()])
         scaler.scale(total_loss * loss_scale).backward()
 
         metrics.update({f"loss/{name}": loss for name, loss in losses.items()})
         metrics.update({"opt/loss": total_loss})
-        return (post_stoch, post_deter), metrics
+        return (post_stoch, post_deter), metrics, prio_stats
 
     # ------------------------------------------------------------------
     # Split versions of _cal_grad_with_modules for two-sync parallelism.
@@ -1510,7 +1914,7 @@ class Dreamer(nn.Module):
         # === World model: posterior rollout and KL losses ===
         embed = encoder(data)
         if self.opponent_separation:
-            wm_action = torch.cat([data["action"], data["opponent_action"]], dim=-1)
+            wm_action = self._train_wm_action(data)
         else:
             wm_action = data["action"]
         post_stoch, post_deter, post_logit = _rssm.observe(embed, wm_action, initial, data["is_first"])
@@ -1523,7 +1927,8 @@ class Dreamer(nn.Module):
         feat = _rssm.get_feat(post_stoch, post_deter)
         if self.rep_loss == "dreamer":
             recon_losses = {
-                key: torch.mean(-dist.log_prob(data[key])) for key, dist in decoder(post_stoch, post_deter).items()
+                _recon_name(key): torch.mean(-dist.log_prob(data[key]))
+                for key, dist in decoder(post_stoch, post_deter).items()
             }
             losses.update(recon_losses)
         elif self.rep_loss == "r2dreamer":
@@ -1533,8 +1938,9 @@ class Dreamer(nn.Module):
             x2_norm = (x2 - x2.mean(0)) / (x2.std(0) + 1e-8)
             c = torch.mm(x1_norm.T, x2_norm) / (B * T)
             invariance_loss = (torch.diagonal(c) - 1.0).pow(2).sum()
-            off_diag_mask = ~torch.eye(x1.shape[-1], dtype=torch.bool, device=x1.device)
-            redundancy_loss = c[off_diag_mask].pow(2).sum()
+            # Sum of squared off-diagonal entries, without materialising a boolean mask
+            # over the (E x E) matrix (E = 8192 at 128 px): total minus diagonal.
+            redundancy_loss = c.pow(2).sum() - torch.diagonal(c).pow(2).sum()
             losses["barlow"] = invariance_loss + self.barlow_lambd * redundancy_loss
         elif self.rep_loss == "infonce":
             x1 = prj(feat[:, :].reshape(B * T, -1))
@@ -1545,6 +1951,13 @@ class Dreamer(nn.Module):
             losses["infonce"] = torch.nn.functional.cross_entropy(norm_logits, labels)
         else:
             raise NotImplementedError(f"rep_loss={self.rep_loss!r} not supported in split path")
+        if self._viz_decoder:
+            # Visualisation decoder: trained on a detached state, so no gradient reaches
+            # the encoder or the RSSM; it only provides videos and pixel probes.
+            losses.update({
+                _recon_name(key): torch.mean(-dist.log_prob(data[key]))
+                for key, dist in decoder(post_stoch.detach(), post_deter.detach()).items()
+            })
 
         losses["rew"] = torch.mean(-reward(feat).log_prob(to_f32(data["reward"])))
         cont_target = 1.0 - to_f32(data["is_terminal"])
@@ -1557,13 +1970,7 @@ class Dreamer(nn.Module):
             post_stoch.reshape(-1, *post_stoch.shape[2:]).detach(),
             post_deter.reshape(-1, *post_deter.shape[2:]).detach(),
         )
-        opp_start = None
-        if self.opponent_separation and self._imag_opponent == "selfplay":
-            if "opp_stoch" in data:
-                opp_start = (
-                    data["opp_stoch"].reshape(-1, *data["opp_stoch"].shape[2:]).detach(),
-                    data["opp_deter"].reshape(-1, *data["opp_deter"].shape[2:]).detach(),
-                )
+        opp_start = self._selfplay_opp_start(data)
         imag_feat, imag_action = self._imagine_with_modules(
             start, self.imag_horizon + 1,
             frozen_rssm=frozen_rssm,
@@ -1708,6 +2115,49 @@ class Dreamer(nn.Module):
         return (post_stoch, post_deter), metrics
 
     @torch.no_grad()
+    def _sequence_error_stats(self, rew_err, val_err, last, is_first):
+        """Per-row (max, sum, count) of the reward loss and of the value error.
+
+        rew_err (B, T); val_err (B, T-1) for G_t at rows 0..T-2; last/is_first (B, T, 1).
+        Steps within ``prio_burn_in`` of the window start or of an episode start are
+        left out; value errors also at is_last rows (no target there).
+        Returns (B, 6): r_max, r_sum, r_cnt, v_max, v_sum, v_cnt (float32).
+        """
+        B, T = rew_err.shape
+        first = to_f32(is_first).reshape(B, T) > 0.5
+        t = torch.arange(T, device=rew_err.device).expand(B, T)
+        seg_start = torch.cummax(torch.where(first, t, torch.zeros_like(t)), dim=1).values
+        keep = (t - seg_start) >= self._prio_burn_in
+        keep_v = keep[:, :-1] & (to_f32(last).reshape(B, T)[:, :-1] < 0.5)
+        rew_err = rew_err.float()
+        val_err = val_err.float()
+        neg = torch.full_like(rew_err, -1.0)
+        r_max = torch.where(keep, rew_err, neg).amax(1)
+        r_sum = torch.where(keep, rew_err, torch.zeros_like(rew_err)).sum(1)
+        v_max = torch.where(keep_v, val_err, neg[:, :-1]).amax(1)
+        v_sum = torch.where(keep_v, val_err, torch.zeros_like(val_err)).sum(1)
+        return torch.stack(
+            [r_max, r_sum, keep.sum(1).float(), v_max, v_sum, keep_v.sum(1).float()], dim=-1
+        ).clone()
+
+    @torch.no_grad()
+    def _selfplay_opp_start(self, data):
+        """Per-timestep opponent RSSM states from the buffer: (B, T, ...) -> (B*T, ...).
+
+        With a scheduled opponent, rows recorded against a different phase hold
+        latents of another model (or zeros for a non-Dreamer opponent); those
+        rows start from the opponent RSSM's initial (zero) state instead.
+        """
+        if not (self.opponent_separation and self._imag_opponent == "selfplay") or "opp_stoch" not in data:
+            return None
+        stoch = data["opp_stoch"].reshape(-1, *data["opp_stoch"].shape[2:]).detach()
+        deter = data["opp_deter"].reshape(-1, *data["opp_deter"].shape[2:]).detach()
+        if self._imag_opp_phase is not None and "opp_phase" in data:
+            keep = data["opp_phase"].reshape(-1) == float(self._imag_opp_phase)
+            stoch = stoch * keep.view(-1, *([1] * (stoch.dim() - 1))).to(stoch.dtype)
+            deter = deter * keep.view(-1, *([1] * (deter.dim() - 1))).to(deter.dtype)
+        return stoch, deter
+
     def _imagine(self, start, imag_horizon, opp_start=None):
         """Roll out the policy in latent space using primary frozen modules."""
         return self._imagine_with_modules(
@@ -1717,6 +2167,8 @@ class Dreamer(nn.Module):
             imag_opp_rssm=self._imag_opp_rssm,
             imag_opp_actor=self._imag_opp_actor,
             opp_start=opp_start,
+            decoder=getattr(self, "decoder", None),
+            imag_opp_encoder=self._imag_opp_encoder,
         )
 
     @torch.no_grad()
@@ -1725,11 +2177,19 @@ class Dreamer(nn.Module):
         frozen_rssm, frozen_actor,
         imag_opp_rssm=None, imag_opp_actor=None,
         opp_start=None,
+        decoder=None, imag_opp_encoder=None,
     ):
         """Roll out the policy in latent space using provided modules.
 
         Same logic as ``_imagine`` but parameterised so replicas can pass
         their own frozen copies and opponent modules.
+
+        Self-play imagination has two opponent worlds (``model.imag_opponent_world``):
+        "separate" (default): the opponent RSSM advances on its own prior, so it never sees
+        our imagined state; "shared": after each of our imagined steps, our decoded next state
+        mapped to the opponent's seat (``set_imag_opponent_view``) is the opponent's
+        observation (``imag_opp_encoder`` + posterior step), so it reacts to the same ball.
+        ``decoder`` (our state decoder) and ``imag_opp_encoder`` are only used by "shared".
         """
         # (B, S, K), (B, D)
         feats = []
@@ -1739,14 +2199,18 @@ class Dreamer(nn.Module):
 
         # Initialise opponent RSSM for selfplay imagination.
         selfplay = self.opponent_separation and self._imag_opponent == "selfplay"
+        shared = selfplay and self._imag_opp_world == "shared"
         if selfplay:
             if opp_start is not None:
                 opp_stoch, opp_deter = opp_start
             else:
                 opp_stoch, opp_deter = imag_opp_rssm.initial(B)
             opp_prev_action = torch.zeros(B, imag_opp_rssm._act_dim, device=stoch.device)
+        if shared:
+            self._check_shared_world(decoder, imag_opp_encoder)
+            no_reset = torch.zeros(B, dtype=torch.bool, device=stoch.device)
 
-        for _ in range(imag_horizon):
+        for step in range(imag_horizon):
             # (B, F)
             feat = frozen_rssm.get_feat(stoch, deter)
             # (B, A)
@@ -1760,24 +2224,228 @@ class Dreamer(nn.Module):
                     opp_feat = imag_opp_rssm.get_feat(opp_stoch, opp_deter)
                     opp_action = imag_opp_actor(opp_feat).rsample()
                     # Player world-model action: [player, opponent]
-                    wm_action = torch.cat([player_action, opp_action], dim=-1)  # (B, 4)
+                    wm_action = torch.cat(
+                        [player_action, self._opponent_input(opp_action, torch.ones_like(opp_action[..., :1]))], dim=-1
+                    )  # (B, 4 or 5)
                     # Opponent RSSM prev_action: [opponent, player] (reversed
                     # perspective, matching DreamerSelfPlayWrapper.step()).
-                    opp_prev_action = torch.cat([opp_action, player_action], dim=-1)
-                    # Opponent prior transition (no observations in imagination).
-                    opp_stoch, opp_deter = imag_opp_rssm.img_step(
-                        opp_stoch, opp_deter, opp_prev_action
-                    )
+                    opp_prev_action = self._with_known_flag(imag_opp_rssm, torch.cat([opp_action, player_action], dim=-1))
+                    if not shared:
+                        # Opponent prior transition (no observations in imagination).
+                        opp_stoch, opp_deter = imag_opp_rssm.img_step(
+                            opp_stoch, opp_deter, opp_prev_action
+                        )
                 else:
                     opp_action = self._get_imag_opponent_action(feat, player_action)
-                    wm_action = torch.cat([player_action, opp_action], dim=-1)  # (B, 4)
+                    known = torch.full_like(opp_action[..., :1], float(self._imag_opponent != "zero"))
+                    wm_action = torch.cat([player_action, self._opponent_input(opp_action, known)], dim=-1)
             else:
                 wm_action = player_action  # (B, 2)
             stoch, deter = frozen_rssm.img_step(stoch, deter, wm_action)
+            if shared and step < imag_horizon - 1:
+                # The opponent observes our imagined next state from its own seat: encoder and
+                # posterior step, with [its command, ours] as the transition input (as at the
+                # table). After the last step the opponent does not act again: skipped.
+                opp_embed = imag_opp_encoder(self._opponent_view(decoder(stoch, deter)))
+                opp_stoch, opp_deter, _ = imag_opp_rssm.obs_step(
+                    opp_stoch, opp_deter, opp_prev_action, opp_embed, no_reset
+                )
 
         # Stack along sequence dim T_imag.
         # (B, T_imag, F), (B, T_imag, A) — actions are 2D (player only)
         return torch.stack(feats, dim=1), torch.stack(actions, dim=1)
+
+    def _imagine_dynbp(
+        self, start, imag_horizon, frozen_rssm, actor,
+        imag_opp_rssm=None, imag_opp_actor=None, opp_start=None,
+        decoder=None, imag_opp_encoder=None,
+    ):
+        """Differentiable imagination for dynamics backpropagation (model.actor_grad dynamics | mix).
+
+        The rollout of ``_imagine_with_modules`` with the same random draws in the same order, except:
+          - our action is a reparameterised sample (``rsample``: mean + std * eps of the bounded normal)
+            of the TRAINABLE ``actor`` at the detached state (DreamerV1/V2: stop-gradient on the policy
+            input), and the frozen RSSM's prior steps (block-GRU transition, straight-through categorical
+            prior sample) are differentiable w.r.t. it. The frozen copies' parameters have
+            requires_grad False, so they get no gradient;
+          - the self-play opponent (its RSSM and actor) runs under no_grad on our detached action: its
+            command enters our transition as a constant, so no gradient reaches the opponent networks
+            and none flows through the opponent's reaction to our actions;
+          - no transition after the last step (``_imagine_with_modules`` computes one and discards it).
+        With ``actor_grad_checkpoint`` each prior step is recomputed in backward (activation checkpointing,
+        RNG state replayed, so the recomputed step draws the same categorical sample); only its inputs are kept.
+
+        "shared" opponent world (``model.imag_opponent_world``, branch shared-dynbp 2026-10-13): after each of
+        our prior steps the opponent observes our new imagined state (our live ``decoder`` -> seat map ->
+        ``imag_opp_encoder`` -> its posterior step), all under no_grad on the DETACHED state: the opponent is
+        part of the environment for our actor, as in "separate" (its command enters our next transition as a
+        constant; no gradient flows through its perception of our state or its reaction), and the decoder (a
+        live world-model module) gets no gradient and keeps no graph from the actor loss. The opponent also
+        observes our final state, as in the no_grad "shared" rollout: its posterior sample comes before our last
+        action's draw, so the rollout keeps that rollout's random draws in the same order (same states, actions).
+
+        Returns (B, T_imag, F) features carrying the graph and (B, T_imag, A) actions.
+        """
+        feats = []
+        actions = []
+        stoch, deter = start
+        B = stoch.shape[0]
+        selfplay = self.opponent_separation and self._imag_opponent == "selfplay"
+        shared = selfplay and self._imag_opp_world == "shared"
+        if selfplay:
+            if opp_start is not None:
+                opp_stoch, opp_deter = opp_start
+            else:
+                opp_stoch, opp_deter = imag_opp_rssm.initial(B)
+        if shared:
+            self._check_shared_world(decoder, imag_opp_encoder)
+            no_reset = torch.zeros(B, dtype=torch.bool, device=stoch.device)
+
+        for t in range(imag_horizon):
+            # (B, F)
+            feat = frozen_rssm.get_feat(stoch, deter)
+            # (B, A)
+            player_action = actor(feat.detach()).rsample()
+            feats.append(feat)
+            actions.append(player_action)
+            if t == imag_horizon - 1:
+                break
+            if self.opponent_separation:
+                if selfplay:
+                    with torch.no_grad():
+                        opp_feat = imag_opp_rssm.get_feat(opp_stoch, opp_deter)
+                        opp_action = imag_opp_actor(opp_feat).rsample()
+                        opp_prev_action = self._with_known_flag(
+                            imag_opp_rssm, torch.cat([opp_action, player_action.detach()], dim=-1)
+                        )
+                        if not shared:
+                            opp_stoch, opp_deter = imag_opp_rssm.img_step(opp_stoch, opp_deter, opp_prev_action)
+                    known = torch.ones_like(opp_action[..., :1])
+                else:
+                    opp_action = self._get_imag_opponent_action(feat, player_action)
+                    known = torch.full_like(opp_action[..., :1], float(self._imag_opponent != "zero"))
+                wm_action = torch.cat([player_action, self._opponent_input(opp_action, known)], dim=-1)
+            else:
+                wm_action = player_action
+            if self.actor_grad_checkpoint:
+                stoch, deter = checkpoint(frozen_rssm.img_step, stoch, deter, wm_action, use_reentrant=False)
+            else:
+                stoch, deter = frozen_rssm.img_step(stoch, deter, wm_action)
+            if shared and t < imag_horizon - 1:
+                # The opponent observes our imagined next state from its seat (see the docstring): detached, no_grad.
+                with torch.no_grad():
+                    opp_embed = imag_opp_encoder(self._opponent_view(decoder(stoch.detach(), deter.detach())))
+                    opp_stoch, opp_deter, _ = imag_opp_rssm.obs_step(
+                        opp_stoch, opp_deter, opp_prev_action, opp_embed, no_reset
+                    )
+
+        return torch.stack(feats, dim=1), torch.stack(actions, dim=1)
+
+    def _actor_critic_dynbp(
+        self, start, opp_start, actor, value, frozen,
+        imag_opp_rssm, imag_opp_actor, ret_norm_state, losses, metrics,
+        decoder=None, imag_opp_encoder=None,
+    ):
+        """Actor and critic losses for model.actor_grad dynamics | mix (fills ``losses``/``metrics``).
+
+        Same quantities as the reinforce branch of ``_cal_grad_with_modules``; what differs is where
+        gradients flow:
+          - the imagined states (``_imagine_dynbp``) carry the graph from our reparameterised actions
+            through the frozen prior transitions; reward, continuation and the critic bootstrap are the
+            frozen heads at those states, so the lambda return R is differentiable w.r.t. the actions.
+            No parameter other than the actor's receives a gradient from the actor loss (frozen copies,
+            detached start posteriors, opponent under no_grad; in the "shared" world also our decoder,
+            which feeds the opponent's observation under no_grad on the detached state);
+          - actor objective: R normalised exactly like the reinforce advantage, (R - offset) / scale with
+            the same ReturnEMA (5%-95% return range, offset and scale detached; the offset does not change
+            the gradient). "mix": actor_grad_mix * that + (1 - actor_grad_mix) * log pi(a) * sg(adv),
+            adv = (R - v) / scale as in reinforce. Step weights (cumulative continuation x discount),
+            entropy bonus and smoothness as before, on the actor at the detached states;
+          - the critic is trained on detached states and detached targets, as before.
+
+        Returns the detached imagined return (B*T, T_imag-1, 1) for the replay value targets.
+        """
+        frozen_rssm = frozen["rssm"]
+        frozen_reward = frozen["reward"]
+        frozen_cont = frozen["cont"]
+        frozen_value = frozen["value"]
+        frozen_slow_value = frozen["slow_value"]
+        # (B*T, T_imag, F) with the graph, (B*T, T_imag, A)
+        imag_feat, imag_action = self._imagine_dynbp(
+            start, self.imag_horizon + 1, frozen_rssm, actor,
+            imag_opp_rssm=imag_opp_rssm, imag_opp_actor=imag_opp_actor, opp_start=opp_start,
+            decoder=decoder, imag_opp_encoder=imag_opp_encoder,
+        )
+        imag_action = imag_action.detach()
+        feat_sg = imag_feat.detach()
+
+        def heads(feat):
+            return frozen_reward(feat).mode(), frozen_cont(feat).mean, frozen_value(feat).mode()
+
+        # (B*T, T_imag, 1), differentiable w.r.t. the imagined states (recomputed in backward with checkpointing)
+        if self.actor_grad_checkpoint:
+            imag_reward, imag_cont, imag_value = checkpoint(heads, imag_feat, use_reentrant=False)
+        else:
+            imag_reward, imag_cont, imag_value = heads(imag_feat)
+        imag_slow_value = frozen_slow_value(feat_sg).mode()
+        disc = 1 - 1 / self.horizon
+        weight = torch.cumprod(imag_cont * disc, dim=1).detach()
+        last = torch.zeros_like(imag_cont)
+        term = 1 - imag_cont
+        # (B*T, T_imag-1, 1), with gradients
+        ret = lambda_return(last, term, imag_reward, imag_value, imag_value, disc, self.lamb)
+        if ret_norm_state is not None:
+            ret_offset, ret_scale = ret_norm_state
+        else:
+            ret_offset, ret_scale = self.return_ema(ret)
+        ret_sg = ret.detach()
+        adv = (ret_sg - imag_value[:, :-1].detach()) / ret_scale
+        ret_normed = (ret - ret_offset) / ret_scale
+
+        policy = actor(feat_sg)
+        entropy = policy.entropy()[:, :-1].unsqueeze(-1)
+        if self.actor_grad == "dynamics":
+            objective = ret_normed
+        else:  # "mix"
+            logpi = policy.log_prob(imag_action)[:, :-1].unsqueeze(-1)
+            mix = self.actor_grad_mix
+            objective = mix * ret_normed + (1 - mix) * logpi * adv
+            metrics["actor_grad_mix"] = mix
+        losses["policy"] = torch.mean(weight[:, :-1] * -(objective + self.act_entropy * entropy))
+        # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
+        mu = policy.mean
+        mu_diff = mu[:, 1:] - mu[:, :-1]
+        smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
+        losses["smoothness"] = torch.mean(weight[:, :-1] * smoothness)
+
+        imag_value_dist = value(feat_sg)
+        tar_padded = torch.cat([ret_sg, 0 * ret_sg[:, -1:]], 1)
+        losses["value"] = torch.mean(
+            weight[:, :-1]
+            * (-imag_value_dist.log_prob(tar_padded) - imag_value_dist.log_prob(imag_slow_value.detach()))[
+                :, :-1
+            ].unsqueeze(-1)
+        )
+        # log (detached: nothing below keeps the imagination graph alive)
+        metrics["ret"] = torch.mean(ret_normed.detach())
+        if ret_norm_state is not None:
+            metrics["ret_005"] = ret_norm_state[0]
+            metrics["ret_095"] = ret_norm_state[1]
+        else:
+            metrics["ret_005"] = self.return_ema.ema_vals[0]
+            metrics["ret_095"] = self.return_ema.ema_vals[1]
+        metrics["adv"] = torch.mean(adv)
+        metrics["adv_std"] = torch.std(adv)
+        metrics["con"] = torch.mean(imag_cont.detach())
+        metrics["rew"] = torch.mean(imag_reward.detach())
+        metrics["val"] = torch.mean(imag_value.detach())
+        metrics["tar"] = torch.mean(ret_sg)
+        metrics["slowval"] = torch.mean(imag_slow_value)
+        metrics["weight"] = torch.mean(weight)
+        metrics["action_entropy"] = torch.mean(entropy.detach())
+        metrics["action_mean_delta_l2"] = torch.mean(smoothness.detach())
+        metrics.update(tools.tensorstats(imag_action, "action"))
+        return ret_sg
 
     @torch.no_grad()
     def _get_imag_opponent_action(self, feat, player_action):
@@ -1799,14 +2467,7 @@ class Dreamer(nn.Module):
         lamb=1 means discounted Monte Carlo return.
         lamb=0 means fixed 1-step return.
         """
-        assert last.shape == term.shape == reward.shape == value.shape == boot.shape
-        live = (1 - to_f32(term))[:, 1:] * disc
-        cont = (1 - to_f32(last))[:, 1:] * lamb
-        interm = reward[:, 1:] + (1 - cont) * live * boot[:, 1:]
-        out = [boot[:, -1]]
-        for i in reversed(range(live.shape[1])):
-            out.append(interm[:, i] + live[:, i] * cont[:, i] * out[-1])
-        return torch.stack(list(reversed(out))[:-1], 1)
+        return lambda_return(last, term, reward, value, boot, disc, lamb)
 
     @torch.no_grad()
     def preprocess(self, data):
@@ -1962,3 +2623,20 @@ class Dreamer(nn.Module):
         x_translated = F.grid_sample(x_padded, grid, mode=mode, padding_mode="zeros", align_corners=False)
 
         return x_translated.reshape(B, T, C, H, W)
+
+
+def video_context_mask(is_first, context_len):
+    """(B, T) bool: True where video prediction uses the posterior (observes the image).
+
+    The first ``context_len`` frames of the window and of every episode that starts
+    inside it (``is_first``) are observed; all other frames are open-loop prior steps.
+    """
+    B, T = is_first.shape
+    mask = torch.zeros(B, T, dtype=torch.bool, device=is_first.device)
+    left = torch.zeros(B, dtype=torch.long, device=is_first.device)
+    for t in range(T):
+        restart = is_first[:, t] | (t == 0)
+        left = torch.where(restart, torch.full_like(left, context_len), left)
+        mask[:, t] = left > 0
+        left = left - 1
+    return mask

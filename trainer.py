@@ -1,7 +1,9 @@
 import cProfile
+import faulthandler
 import json
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -11,6 +13,9 @@ from torch.profiler import ProfilerActivity
 
 
 class OnlineTrainer:
+    # Dump all thread stacks when the training thread makes no progress this long.
+    _STALL_DUMP_S = 600.0
+
     def __init__(
         self, config, replay_buffer, logger, logdir, train_stepper, eval_stepper, initial_step=0, save_fn=None
     ):
@@ -24,6 +29,12 @@ class OnlineTrainer:
         self.eval_every = int(config.eval_every)
         self.eval_episode_num = int(config.eval_episode_num)
         self.video_pred_log = bool(config.video_pred_log)
+        # Minimum environment steps between two logged videos of the same kind (0 = every time).
+        self.video_every = int(float(getattr(config, "video_every", 0) or 0))
+        self._last_video = {}
+        # Observation keys left out of the replay buffer (state-based runs keep "image" only
+        # for the occasional game video of env 0; the model never reads it).
+        self._buffer_exclude = tuple(getattr(config, "buffer_exclude_keys", None) or ())
         self.params_hist_log = bool(config.params_hist_log)
         self.batch_length = int(config.batch_length)
         batch_steps = int(config.batch_size * config.batch_length)
@@ -46,7 +57,10 @@ class OnlineTrainer:
             self._should_log._last = self._step + self._action_repeat
             self._updates_needed._last = self._step
             if self._should_save is not None:
-                self._should_save._last = self._step
+                # Stay on the save grid (multiples of save_checkpoint_every) after a resume, so
+                # checkpoints keep round step numbers (pruning and rewinding rely on them).
+                every = int(config.save_checkpoint_every)
+                self._should_save._last = self._step - self._step % every
         else:
             self._step = 0
         self._fps = tools.FPSTracker()
@@ -68,6 +82,16 @@ class OnlineTrainer:
     def on_log(self) -> None:
         """Called at each logging step.  Override to add custom metrics."""
         pass
+
+    def _video_due(self, kind):
+        """True when a video of this kind may be logged now (at most one per video_every steps)."""
+        if self.video_every <= 0:
+            return True
+        last = self._last_video.get(kind)
+        if last is not None and self._step - last < self.video_every:
+            return False
+        self._last_video[kind] = self._step
+        return True
 
     def eval(self, agent, train_step):
         """Run evaluation episodes.
@@ -119,9 +143,9 @@ class OnlineTrainer:
             if key == "log_success":
                 value = torch.clip(value, max=1.0)  # make sure 1.0 for success episode
             self.logger.scalar(f"episode/eval_{key[4:]}", value.mean())
-        if cache is not None and "image" in cache:
+        if cache is not None and "image" in cache and self._video_due("eval_video"):
             self.logger.video("eval_video", tools.to_np(cache["image"][:1]))
-        if self.video_pred_log and cache is not None:
+        if self.video_pred_log and cache is not None and self._video_due("eval_open_loop"):
             initial = agent.get_initial_state(1)
             vp = agent.video_pred(
                 cache[:1],  # give only first batch
@@ -230,7 +254,10 @@ class OnlineTrainer:
                         _torch_profiler.step()
                 if completed > 0:
                     metrics["timing/train_queue_wait_ms"] = _batch_queue_wait_ms
-                    self._train_result_queue.put((completed, metrics))
+                # Always answer the request, even when a pause arrived before
+                # the first update (completed == 0): the main thread has marked
+                # it in flight and waits on the result queue for this answer.
+                self._train_result_queue.put((completed, metrics))
 
                 # Periodic JSONL flush.
                 if _update_idx % 100 == 0:
@@ -263,7 +290,7 @@ class OnlineTrainer:
         if not self._async_training:
             return
         self._train_resume.clear()
-        self._train_paused.wait()
+        self._wait_training(lambda t: (self._train_paused.wait(t), None), "pause acknowledgement")
 
     def _resume_training(self):
         """Resume the training thread."""
@@ -271,6 +298,43 @@ class OnlineTrainer:
             return
         self._train_paused.clear()
         self._train_resume.set()
+
+    def _wait_train_result(self):
+        """Return the next ``(completed, metrics)`` from the training thread."""
+
+        def poll(timeout):
+            try:
+                return True, self._train_result_queue.get(timeout=timeout)
+            except queue.Empty:
+                return False, None
+
+        return self._wait_training(poll, "training result")
+
+    def _wait_training(self, poll, what):
+        """Wait on the training thread without ever blocking unboundedly.
+
+        ``poll(timeout)`` returns ``(done, value)``.  Between polls, re-raise a
+        training-thread exception, fail if the thread died, and dump all thread
+        stacks every ``_STALL_DUMP_S`` seconds without progress.  Stacks go to
+        the original stderr: ``sys.stderr`` is a Tee without a file descriptor.
+        """
+        last_dump = time.monotonic()
+        while True:
+            done, value = poll(1.0)
+            if done:
+                return value
+            self._check_train_exception()
+            if self._train_thread is not None and not self._train_thread.is_alive():
+                raise RuntimeError(f"Training thread exited while main thread waited for {what}")
+            if time.monotonic() - last_dump >= self._STALL_DUMP_S:
+                last_dump = time.monotonic()
+                print(
+                    f"[step {self._step}] no {what} from training thread for {self._STALL_DUMP_S:.0f}s, "
+                    "dumping all thread stacks:",
+                    file=sys.__stderr__,
+                    flush=True,
+                )
+                faulthandler.dump_traceback(file=sys.__stderr__, all_threads=True)
 
     def _check_train_exception(self):
         """Re-raise any exception from the training thread."""
@@ -305,10 +369,12 @@ class OnlineTrainer:
         done = torch.ones(stepper.env_num, dtype=torch.bool, device=agent.device)
         returns = torch.zeros(stepper.env_num, dtype=torch.float32, device=agent.device)
         lengths = torch.zeros(stepper.env_num, dtype=torch.int32, device=agent.device)
-        episode_ids = torch.arange(stepper.env_num, dtype=torch.int32, device=agent.device)
+        # New episode ids start after the ones in a restored replay buffer (0 otherwise).
+        _id_base = int(getattr(self.replay_buffer, "episode_id_offset", 0))
+        episode_ids = torch.arange(_id_base, _id_base + stepper.env_num, dtype=torch.int32, device=agent.device)
         # Global counter for unique episode IDs — incremented whenever an env
         # resets so SliceSampler never samples across episode boundaries.
-        _next_episode_id = stepper.env_num
+        _next_episode_id = _id_base + stepper.env_num
         train_metrics = {}
         episode_scores: list[float] = []
         episode_lengths: list[float] = []
@@ -332,7 +398,7 @@ class OnlineTrainer:
         self._train_result_queue = queue.Queue()
         self._train_exception = None
         stop_event = threading.Event()
-        train_thread = None
+        train_thread = self._train_thread = None
 
         # Level 1 main-loop timing accumulators (reset each log window).
         _main_timing = {
@@ -348,7 +414,7 @@ class OnlineTrainer:
                 if self._async_training and _training_in_flight:
                     try:
                         _num, _metrics = self._train_result_queue.get_nowait()
-                        train_metrics = _metrics
+                        train_metrics = _metrics or train_metrics
                         update_count += _num
                         _training_in_flight = False
                     except queue.Empty:
@@ -357,12 +423,28 @@ class OnlineTrainer:
                     self._check_train_exception()
 
                 # --- Evaluation ---
-                if self._should_eval(self._step) and self.eval_episode_num > 0:
+                _eval_due = self._should_eval(self._step)
+                if _eval_due and self.eval_episode_num <= 0 and hasattr(self, "rotation_hook"):
+                    # No evaluation games: only the between-window hook (e.g. the PFSP opponent rotation), with
+                    # training paused; the running training games continue.
+                    if self._async_training and _training_in_flight:
+                        _num, _metrics = self._wait_train_result()
+                        train_metrics = _metrics or train_metrics
+                        update_count += _num
+                        _training_in_flight = False
+                    if _training_started:
+                        self._pause_training()
+                    agent.sync_inference_if_needed()
+                    self.rotation_hook(agent, self._step)
+                    self._fps.reset(self._step, skip_next=True)
+                    if _training_started:
+                        self._resume_training()
+                if _eval_due and self.eval_episode_num > 0:
                     # Wait for all in-flight training to finish so metrics
                     # and weights are fully up to date before eval.
                     if self._async_training and _training_in_flight:
-                        _num, _metrics = self._train_result_queue.get()
-                        train_metrics = _metrics
+                        _num, _metrics = self._wait_train_result()
+                        train_metrics = _metrics or train_metrics
                         update_count += _num
                         _training_in_flight = False
                     if _training_started:
@@ -400,8 +482,8 @@ class OnlineTrainer:
                 # --- Periodic checkpoint saving ---
                 if self._save_fn is not None and self._should_save is not None and self._should_save(self._step):
                     if self._async_training and _training_in_flight:
-                        _num, _metrics = self._train_result_queue.get()
-                        train_metrics = _metrics
+                        _num, _metrics = self._wait_train_result()
+                        train_metrics = _metrics or train_metrics
                         update_count += _num
                         _training_in_flight = False
                     if _training_started:
@@ -417,8 +499,9 @@ class OnlineTrainer:
                     for i, d in enumerate(done):
                         if d and lengths[i] > 0:
                             if i == 0 and len(video_cache) > 0:
-                                video = torch.stack(video_cache, axis=0)
-                                self.logger.video("train_video", tools.to_np(video[None]))
+                                if self._video_due("train_video"):
+                                    video = torch.stack(video_cache, axis=0)
+                                    self.logger.video("train_video", tools.to_np(video[None]))
                                 video_cache = []
                             episode_scores.append(returns[i].item())
                             episode_lengths.append(lengths[i].item())
@@ -443,7 +526,11 @@ class OnlineTrainer:
 
                 # Store transition.
                 trans["action"] = act * ~done.unsqueeze(-1)
-                if "opponent_action" in trans:
+                # Legacy timing: the stored opponent command is shifted into the
+                # next row, so it is masked like the own action. Aligned timing
+                # keeps it in this row, where it produced this (possibly
+                # terminal) observation, so it must not be masked.
+                if "opponent_action" in trans and not getattr(agent, "aligned_opponent_action", False):
                     trans["opponent_action"] = trans["opponent_action"] * ~done.unsqueeze(-1)
                 trans["stoch"] = agent_state["stoch"]
                 trans["deter"] = agent_state["deter"]
@@ -451,7 +538,8 @@ class OnlineTrainer:
                 if "image" in trans:
                     video_cache.append(trans["image"][0])
                 _t = time.perf_counter()
-                self.replay_buffer.add_transition(trans.detach())
+                stored = trans.exclude(*self._buffer_exclude) if self._buffer_exclude else trans
+                self.replay_buffer.add_transition(stored.detach())
                 _main_timing["buffer_add_ms"] += (time.perf_counter() - _t) * 1000
                 returns += trans["reward"][:, 0]
 
@@ -491,7 +579,7 @@ class OnlineTrainer:
                             # =================================================
                             # Phase 3: Start training thread (multi-GPU)
                             # =================================================
-                            train_thread = threading.Thread(
+                            train_thread = self._train_thread = threading.Thread(
                                 target=self._training_loop,
                                 args=(agent, stop_event),
                                 daemon=True,
@@ -518,8 +606,8 @@ class OnlineTrainer:
                             # Wait for previous batch to finish (same as the
                             # original synchronous code where updates block).
                             if _training_in_flight:
-                                _num, _metrics = self._train_result_queue.get()
-                                train_metrics = _metrics
+                                _num, _metrics = self._wait_train_result()
+                                train_metrics = _metrics or train_metrics
                                 update_count += _num
                                 _training_in_flight = False
                             update_num = self._updates_needed(self._step)
@@ -549,7 +637,7 @@ class OnlineTrainer:
                     _train_fps = self._fps.compute(self._step)
                     if _train_fps is not None:
                         self.logger.scalar("fps/train", _train_fps)
-                    if self.video_pred_log:
+                    if self.video_pred_log and self._video_due("open_loop"):
                         # video_pred reads inference copies on sim device.
                         # Pause training to ensure consistent weights during sync.
                         if _training_started:
@@ -558,7 +646,16 @@ class OnlineTrainer:
                         _sample = self.replay_buffer.sample()
                         if _sample is not None:
                             data, _, initial, _opp_initial = _sample
-                            vp = agent.video_pred(data, initial)
+                            try:
+                                vp = agent.video_pred(data, initial)
+                            except torch.OutOfMemoryError:
+                                # Diagnostic only: on a shared GPU a transient
+                                # allocation spike must not end the run.
+                                vp = None
+                                del data, initial
+                                torch.cuda.empty_cache()
+                                print(f"[step {self._step}] video_pred skipped: CUDA out of memory")
+                                self.logger.scalar("timing/video_pred_oom", 1.0)
                             if vp is not None:
                                 self.logger.video("open_loop", tools.to_np(vp))
                         if _training_started:

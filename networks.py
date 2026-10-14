@@ -1,4 +1,5 @@
 import math
+import os
 import re
 from functools import partial
 
@@ -56,6 +57,14 @@ class BlockLinear(nn.Module):
         return x + self.bias
 
 
+# Speed (2026-10-08, compile-speed branch; off unless KLASK_CONV_FAST=1): for stride-1, dilation-1, odd
+# kernels TF "SAME" padding is symmetric (k // 2 per side), so the convolution's own zero padding gives the
+# identical result without F.pad's full copy of every activation map; conv weights and activations are
+# kept channels-last, the layout of the fast fp16 cuDNN kernels (the NHWC inputs are already a
+# channels-last view, so no conversion copies are needed).
+CONV_FAST = os.environ.get("KLASK_CONV_FAST", "0") == "1"
+
+
 class Conv2dSamePad(nn.Conv2d):
     """A Conv2d layer that emulates TensorFlow's 'SAME' padding."""
 
@@ -64,6 +73,9 @@ class Conv2dSamePad(nn.Conv2d):
         return max((i_div_s_ceil - 1) * s + (k - 1) * d + 1 - i, 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (CONV_FAST and self.stride == (1, 1) and self.dilation == (1, 1) and self.kernel_size[0] % 2 == 1
+                and self.kernel_size[1] % 2 == 1 and self.padding == (0, 0)):
+            return F.conv2d(x, self.weight, self.bias, 1, (self.kernel_size[0] // 2, self.kernel_size[1] // 2), 1, self.groups)
         ih, iw = x.size()[-2:]
         pad_h = self._calc_same_pad(ih, self.kernel_size[0], self.stride[0], self.dilation[0])
         pad_w = self._calc_same_pad(iw, self.kernel_size[1], self.stride[1], self.dilation[1])
@@ -217,6 +229,8 @@ class ConvEncoder(nn.Module):
 
         self.out_dim = self.depths[-1] * h * w
         self.layers = nn.Sequential(*layers)
+        if CONV_FAST:
+            self.layers.to(memory_format=torch.channels_last)
 
     def forward(self, obs):
         """Encode image-like observations with a CNN."""
@@ -226,6 +240,8 @@ class ConvEncoder(nn.Module):
         x = obs.reshape(-1, *obs.shape[-3:])
         # (B*T, C, H, W)
         x = x.permute(0, 3, 1, 2)
+        if CONV_FAST:
+            x = x.contiguous(memory_format=torch.channels_last)
         # (B*T, C_feat, H_feat, W_feat)
         x = self.layers(x)
         # (B*T, C_feat*H_feat*W_feat)
@@ -265,6 +281,8 @@ class ConvDecoder(nn.Module):
         layers.append(Conv2dSamePad(in_dim, self._shape[0], self.kernel_size, stride=1, bias=True))
         self.layers = nn.Sequential(*layers)
         self.apply(weight_init_)
+        if CONV_FAST:
+            self.layers.to(memory_format=torch.channels_last)
 
     def forward(self, stoch, deter):
         """Decode latent states into images.
@@ -302,6 +320,8 @@ class ConvDecoder(nn.Module):
         x = self.sp_norm(x0 + x1)
         # (B*T, C_feat, H_feat, W_feat)
         x = x.permute(0, 3, 1, 2)
+        if CONV_FAST:
+            x = x.contiguous(memory_format=torch.channels_last)
         x = self.layers(x)  # Upsamples to original H, W
         # (B*T, H, W, C)
         x = x.permute(0, 2, 3, 1)

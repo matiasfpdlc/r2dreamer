@@ -310,27 +310,29 @@ class Logger:
         self._histograms[name] = np.array(value)
 
     def write(self, step):
-        scalars = list(self._scalars.items())
+        # Swap the pending dicts out first: write() can run in a background thread while the
+        # main loop keeps adding values (iterating the live dicts raised "dictionary changed
+        # size during iteration" and dropped that write).
+        scalars, self._scalars = list(self._scalars.items()), {}
+        images, self._images = list(self._images.items()), {}
+        videos, self._videos = list(self._videos.items()), {}
+        histograms = list(self._histograms.items())
         print(f"[{step}]", " / ".join(f"{k} {v:.1f}" for k, v in scalars))
         for name, value in scalars:
             for b in self._backends:
                 b.log_scalar(name, value, step)
-        for name, value in self._images.items():
+        for name, value in images:
             for b in self._backends:
                 b.log_image(name, value, step)
-        for name, value in self._videos.items():
+        for name, value in videos:
             for b in self._backends:
                 b.log_video(name, value, step)
-        for name, value in self._histograms.items():
+        for name, value in histograms:
             for b in self._backends:
                 b.log_histogram(name, value, step)
 
         for b in self._backends:
             b.flush()
-
-        self._scalars = {}
-        self._images = {}
-        self._videos = {}
 
     def log_hydra_config(self, config, name="config", step=0, log_hparams=False, hparams_run_name="."):
         """
