@@ -23,6 +23,8 @@ prio_burn_in: 8 # learned sequence priorities: steps after a window/episode star
 opponent_separation: false
 imag_opponent: 'random' # "random" | "zero" | "selfplay"
 imag_opponent_world: separate # selfplay imagination: "separate" (opponent rolls its own prior) | "shared" (opponent observes our decoded state each step; state input, needs imag_opponent_recompute and a seat map)
+imag_opponent_mask_p: 0.0 # selfplay imagination: probability that a rollout treats the opponent's command as unknown (zeroed) in our world model (0 = always known)
+act_opponent_unknown: false # acting: treat the opponent command as unknown (zeroed) at every step, the table condition (replay keeps the true command)
 trajectory_mirroring: false
 actor_grad: reinforce # actor gradient: "reinforce" (DreamerV3, default) | "dynamics" (backpropagation through the frozen
                       # world model into reparameterised actions; one training GPU, continuous actions) | "mix".

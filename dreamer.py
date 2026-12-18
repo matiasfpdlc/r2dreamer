@@ -4,6 +4,7 @@ import os
 import time
 from collections import OrderedDict
 
+import contact_weight
 import distributions as dists
 import networks
 import rssm
@@ -121,6 +122,10 @@ class Dreamer(nn.Module):
         self.micro_batch_size = int(config.micro_batch_size)
         self.act_entropy = float(config.act_entropy)
         self.kl_free = float(config.kl_free)
+        # v6 2026-11-19: contact-weighted KL (model.contact_weight; None = off = the v5 KL, contact_weight.py)
+        self._contact_weight = contact_weight.parse_config(getattr(config, "contact_weight", None), self.kl_free)
+        if self._contact_weight is not None:
+            print(contact_weight.describe(self._contact_weight), flush=True)
         self.imag_horizon = int(config.imag_horizon)
         self.horizon = int(config.horizon)
         self.lamb = float(config.lamb)
@@ -164,6 +169,23 @@ class Dreamer(nn.Module):
             raise ValueError(f"model.imag_opponent_world must be 'separate' or 'shared', got {self._imag_opp_world!r}")
         if self._imag_opp_world == "shared" and not self._opp_recompute:
             raise ValueError("model.imag_opponent_world 'shared' needs model.imag_opponent_recompute=true (the opponent encoder)")
+        # Self-play imagination: probability that an imagined rollout treats the opponent's command as unknown in our
+        # world model for all its steps (masked by availability 0: a zero command without opponent_dropout.flag, as
+        # opponent_dropout does in world-model training); the imagined opponent still acts in its own world.
+        # 0 = always known (default, unchanged behaviour); 1 = our world model never sees the opponent in imagination.
+        # Ported from the Atari 2P fork (atari-2p-v3shared, "ft100" fine-tune), 2026-10-30.
+        self._imag_opp_mask_p = float(getattr(config, "imag_opponent_mask_p", 0.0) or 0.0)
+        if not 0.0 <= self._imag_opp_mask_p <= 1.0:
+            raise ValueError(f"model.imag_opponent_mask_p must be in [0, 1], got {self._imag_opp_mask_p}")
+        # Acting without the opponent's command (the table condition: on the rig the opponent command is always zero):
+        # the acting filter treats the opponent command as unknown (availability 0 -> a zero command) at every step.
+        # Replay data keep the true commands (trajectory mirroring and opponent_dropout need them). Default off.
+        self._act_opp_unknown = bool(getattr(config, "act_opponent_unknown", False))
+        if self._act_opp_unknown:
+            print("act_opponent_unknown: acting with the opponent command marked unknown (zeroed)", flush=True)
+        if self._imag_opp_mask_p > 0.0:
+            print(f"imag_opponent_mask_p: {self._imag_opp_mask_p} of self-play imagination rollouts without the "
+                  "opponent command", flush=True)
         # Seat map of "shared" ({obs key: (index, sign)}: opponent view = own[..., index] * sign),
         # installed by the caller with set_imag_opponent_view (only the env knows its layout).
         self._imag_opp_view = None
@@ -172,6 +194,8 @@ class Dreamer(nn.Module):
         self.opponent_latent = bool(_ol_cfg is not None and getattr(_ol_cfg, "enabled", False))
         if self.opponent_latent and self.opponent_separation:
             raise ValueError("rssm.opponent_latent and opponent_separation are mutually exclusive")
+        if self.opponent_latent and self._contact_weight is not None:
+            raise ValueError("model.contact_weight is not implemented for rssm.opponent_latent (joint free bits)")
         # Sequence priorities: the first `prio_burn_in` steps after a window start or
         # an episode start are left out of the per-sequence error statistics (stale or
         # cold start latents there say nothing about the data).
@@ -266,6 +290,10 @@ class Dreamer(nn.Module):
         self._slow_value_updates = 0
 
         self._loss_scales = dict(config.loss_scales)
+        # 2026-11-10: smoothness shape (l2 = squared change, default; l1 = smooth absolute change)
+        self._smooth_shape = str(getattr(config, "smoothness_shape", "l2") or "l2")
+        self._smooth_eps = float(getattr(config, "smoothness_eps", 1e-6) or 1e-6)
+        assert self._smooth_shape in ("l1", "l2"), self._smooth_shape
         self._log_grads = bool(config.log_grads)
 
         modules = {
@@ -672,7 +700,7 @@ class Dreamer(nn.Module):
             opp_prev = obs["opponent_action"].to(device=prev_action.device, dtype=prev_action.dtype)
             flag = getattr(self, "opponent_flag", False)
             prev_action = torch.cat(
-                [prev_action[..., : self.act_dim], _opponent_input(opp_prev, _availability(obs, opp_prev), flag)], dim=-1
+                [prev_action[..., : self.act_dim], _opponent_input(opp_prev, self._act_availability(obs, opp_prev), flag)], dim=-1
             )
         # (B, S, K), (B, D)
         stoch, deter, _ = self._inference_rssm.obs_step(prev_stoch, prev_deter, prev_action, embed, obs["is_first"])
@@ -699,7 +727,7 @@ class Dreamer(nn.Module):
         elif self.opponent_separation:
             opp_act = obs.get("opponent_action", torch.zeros_like(action))
             flag = getattr(self, "opponent_flag", False)
-            wm_action = torch.cat([action, _opponent_input(opp_act, _availability(obs, opp_act), flag)], dim=-1)
+            wm_action = torch.cat([action, _opponent_input(opp_act, self._act_availability(obs, opp_act), flag)], dim=-1)
         else:
             wm_action = action
         out = {"stoch": stoch, "deter": deter, "prev_action": wm_action}
@@ -709,6 +737,19 @@ class Dreamer(nn.Module):
 
     def _opponent_input(self, opp, available):
         return _opponent_input(opp, available, self.opponent_flag)
+
+    def _act_availability(self, obs, opp):
+        """Availability of the opponent command for acting: as in ``obs``, or 0 with model.act_opponent_unknown."""
+        avail = _availability(obs, opp)
+        return torch.zeros_like(avail) if getattr(self, "_act_opp_unknown", False) else avail
+
+    @torch.no_grad()
+    def _imag_known_rows(self, batch, device):
+        """(B, 1) availability of the opponent's command per imagined rollout (``model.imag_opponent_mask_p``), or
+        None when the mask is off (then no random number is drawn, so rollouts are unchanged)."""
+        if getattr(self, "_imag_opp_mask_p", 0.0) <= 0.0:
+            return None
+        return (torch.rand(batch, 1, device=device) >= self._imag_opp_mask_p).float()
 
     def _train_wm_action(self, data):
         """World-model action for a training batch (B, T, A): own command plus, with opponent
@@ -1655,6 +1696,8 @@ class Dreamer(nn.Module):
             # Class usage over the batch: exp(entropy of the mean posterior), max = classes.
             u_marg = u_post_probs.reshape(-1, *u_post_probs.shape[-2:]).mean(0)
             metrics["u_perplexity"] = torch.mean(torch.exp(-(u_marg * torch.log(u_marg + 1e-8)).sum(-1)))
+        elif self._contact_weight is not None:  # v6: contact-weighted (or log-only) KL
+            dyn_loss, rep_loss = contact_weight.kl_losses(self._contact_weight, post_logit, prior_logit, data, metrics)
         else:
             dyn_loss, rep_loss = _rssm.kl_loss(post_logit, prior_logit, self.kl_free)
         losses["dyn"] = torch.mean(dyn_loss)
@@ -1795,7 +1838,7 @@ class Dreamer(nn.Module):
             # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
             mu = policy.mean
             mu_diff = mu[:, 1:] - mu[:, :-1]
-            smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
+            smoothness = ((torch.sqrt(mu_diff ** 2 + self._smooth_eps) - self._smooth_eps ** 0.5) if self._smooth_shape == "l1" else mu_diff ** 2).sum(dim=-1, keepdim=True)  # 2026-11-10
             losses["smoothness"] = torch.mean(weight[:, :-1].detach() * smoothness)
 
             imag_value_dist = value(imag_feat)
@@ -1923,7 +1966,10 @@ class Dreamer(nn.Module):
             wm_action = data["action"]
         post_stoch, post_deter, post_logit = _rssm.observe(embed, wm_action, initial, data["is_first"])
         _, prior_logit = _rssm.prior(post_deter)
-        dyn_loss, rep_loss = _rssm.kl_loss(post_logit, prior_logit, self.kl_free)
+        if self._contact_weight is not None:  # v6: contact-weighted (or log-only) KL
+            dyn_loss, rep_loss = contact_weight.kl_losses(self._contact_weight, post_logit, prior_logit, data, metrics)
+        else:
+            dyn_loss, rep_loss = _rssm.kl_loss(post_logit, prior_logit, self.kl_free)
         losses["dyn"] = torch.mean(dyn_loss)
         losses["rep"] = torch.mean(rep_loss)
 
@@ -2056,7 +2102,7 @@ class Dreamer(nn.Module):
         # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
         mu = policy.mean
         mu_diff = mu[:, 1:] - mu[:, :-1]
-        smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
+        smoothness = ((torch.sqrt(mu_diff ** 2 + self._smooth_eps) - self._smooth_eps ** 0.5) if self._smooth_shape == "l1" else mu_diff ** 2).sum(dim=-1, keepdim=True)  # 2026-11-10
         losses["smoothness"] = torch.mean(weight[:, :-1].detach() * smoothness)
 
         imag_value_dist = value(imag_feat)
@@ -2210,6 +2256,7 @@ class Dreamer(nn.Module):
             else:
                 opp_stoch, opp_deter = imag_opp_rssm.initial(B)
             opp_prev_action = torch.zeros(B, imag_opp_rssm._act_dim, device=stoch.device)
+            known_rows = self._imag_known_rows(B, stoch.device)
         if shared:
             self._check_shared_world(decoder, imag_opp_encoder)
             no_reset = torch.zeros(B, dtype=torch.bool, device=stoch.device)
@@ -2228,9 +2275,8 @@ class Dreamer(nn.Module):
                     opp_feat = imag_opp_rssm.get_feat(opp_stoch, opp_deter)
                     opp_action = imag_opp_actor(opp_feat).rsample()
                     # Player world-model action: [player, opponent]
-                    wm_action = torch.cat(
-                        [player_action, self._opponent_input(opp_action, torch.ones_like(opp_action[..., :1]))], dim=-1
-                    )  # (B, 4 or 5)
+                    known = torch.ones_like(opp_action[..., :1]) if known_rows is None else known_rows.to(opp_action.dtype)
+                    wm_action = torch.cat([player_action, self._opponent_input(opp_action, known)], dim=-1)  # (B, 4 or 5)
                     # Opponent RSSM prev_action: [opponent, player] (reversed
                     # perspective, matching DreamerSelfPlayWrapper.step()).
                     opp_prev_action = self._with_known_flag(imag_opp_rssm, torch.cat([opp_action, player_action], dim=-1))
@@ -2301,6 +2347,7 @@ class Dreamer(nn.Module):
                 opp_stoch, opp_deter = opp_start
             else:
                 opp_stoch, opp_deter = imag_opp_rssm.initial(B)
+            known_rows = self._imag_known_rows(B, stoch.device)
         if shared:
             self._check_shared_world(decoder, imag_opp_encoder)
             no_reset = torch.zeros(B, dtype=torch.bool, device=stoch.device)
@@ -2324,7 +2371,7 @@ class Dreamer(nn.Module):
                         )
                         if not shared:
                             opp_stoch, opp_deter = imag_opp_rssm.img_step(opp_stoch, opp_deter, opp_prev_action)
-                    known = torch.ones_like(opp_action[..., :1])
+                    known = torch.ones_like(opp_action[..., :1]) if known_rows is None else known_rows.to(opp_action.dtype)
                 else:
                     opp_action = self._get_imag_opponent_action(feat, player_action)
                     known = torch.full_like(opp_action[..., :1], float(self._imag_opponent != "zero"))
@@ -2419,7 +2466,7 @@ class Dreamer(nn.Module):
         # SkyDreamer smoothness regularization on policy mean only (keeps entropy bonus on σ untouched).
         mu = policy.mean
         mu_diff = mu[:, 1:] - mu[:, :-1]
-        smoothness = (mu_diff ** 2).sum(dim=-1, keepdim=True)
+        smoothness = ((torch.sqrt(mu_diff ** 2 + self._smooth_eps) - self._smooth_eps ** 0.5) if self._smooth_shape == "l1" else mu_diff ** 2).sum(dim=-1, keepdim=True)  # 2026-11-10
         losses["smoothness"] = torch.mean(weight[:, :-1] * smoothness)
 
         imag_value_dist = value(feat_sg)

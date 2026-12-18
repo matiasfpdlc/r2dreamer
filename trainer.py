@@ -96,6 +96,9 @@ class OnlineTrainer:
         self.eval_stepper = eval_stepper
         self.steps = int(config.steps)
         self.pretrain = int(config.pretrain)
+        # 2026-11-08 refill: no updates until the buffer holds refill_steps transitions (0 = off)
+        self._refill_steps = int(getattr(config, "refill_steps", 0) or 0)
+        self._refill_announced = False
         self.eval_every = int(config.eval_every)
         self.eval_episode_num = int(config.eval_episode_num)
         self.video_pred_log = bool(config.video_pred_log)
@@ -113,6 +116,11 @@ class OnlineTrainer:
         self._should_pretrain = tools.Once()
         self._should_log = tools.Every(config.update_log_every)
         self._should_eval = tools.Every(self.eval_every)
+        # 2026-11-19 (v4): extra between-window hooks (PFSP rotations) every rotate_every env steps, set by
+        # set_rotate_every (self_play.pfsp.rotate_every); None = the hook runs at the eval ticks only (as before).
+        self._should_rotate = None
+        self._rotate_every = 0
+        self._last_rotation = None
         self._action_repeat = config.action_repeat
         # Periodic checkpointing
         self._save_fn = save_fn
@@ -130,7 +138,8 @@ class OnlineTrainer:
                 # Stay on the save grid (multiples of save_checkpoint_every) after a resume, so
                 # checkpoints keep round step numbers (pruning and rewinding rely on them).
                 every = int(config.save_checkpoint_every)
-                self._should_save._last = self._step - self._step % every
+                origin = int(getattr(config, "checkpoint_origin", 0))
+                self._should_save._last = self._step - (self._step - origin) % every
         else:
             self._step = 0
         self._fps = tools.FPSTracker()
@@ -152,6 +161,21 @@ class OnlineTrainer:
     def on_episode_end(self, episode_id: int, env_index: int) -> None:
         """Called when an episode ends.  Override to tag episodes in the buffer."""
         pass
+
+    def set_rotate_every(self, every: int) -> None:
+        """2026-11-19 (v4): also run rotation_hook every ``every`` env steps (eval_episode_num 0 only). The eval tick's
+        hook is skipped when the last hook ran less than ``every`` steps ago (with eval_every a multiple of every: one
+        hook per every steps, the eval ticks coincide). Call after construction (the grid starts at the resume step)."""
+        every = int(every)
+        if every <= 0:
+            raise ValueError(f"rotate_every must be > 0, got {every}")
+        if self.eval_episode_num > 0:
+            raise ValueError("rotate_every needs trainer.eval_episode_num 0 (rotations without evaluation games)")
+        self._rotate_every = every
+        self._should_rotate = tools.Every(every)
+        if self._step > 0:
+            self._should_rotate._last = self._step
+            self._last_rotation = self._step
 
     def on_log(self) -> None:
         """Called at each logging step.  Override to add custom metrics."""
@@ -520,7 +544,12 @@ class OnlineTrainer:
 
                 # --- Evaluation ---
                 _eval_due = self._should_eval(self._step)
-                if _eval_due and self.eval_episode_num <= 0 and hasattr(self, "rotation_hook"):
+                _hook_due = _eval_due and self.eval_episode_num <= 0
+                if self._should_rotate is not None:  # 2026-11-19 (v4): rotate_every (off: _hook_due as before)
+                    _hook_due = bool(self._should_rotate(self._step)) or (
+                        _hook_due and (self._last_rotation is None
+                                       or self._step - self._last_rotation >= self._rotate_every))
+                if _hook_due and hasattr(self, "rotation_hook"):
                     # No evaluation games: only the between-window hook (e.g. the PFSP opponent rotation), with
                     # training paused; the running training games continue.
                     _collect_updates()
@@ -533,6 +562,7 @@ class OnlineTrainer:
                         self._pause_training()
                     agent.sync_inference_if_needed()
                     self.rotation_hook(agent, self._step)
+                    self._last_rotation = self._step
                     self._fps.reset(self._step, skip_next=True)
                     if _training_started:
                         self._resume_training()
@@ -665,7 +695,13 @@ class OnlineTrainer:
                 # _updates_needed always returns the same count as the
                 # original code.  The async benefit: the single env step
                 # that follows the dispatch overlaps with the training batch.
-                if self.replay_buffer.count() // stepper.env_num > self.batch_length + 1:
+                if self._refill_steps > 0 and self.replay_buffer.count() < self._refill_steps:
+                    pass  # refilling: collect only
+                elif self.replay_buffer.count() // stepper.env_num > self.batch_length + 1:
+                    if self._refill_steps > 0 and not self._refill_announced:
+                        print(f"Refill done at step {self._step}: buffer holds {self.replay_buffer.count()} transitions; training starts", flush=True)
+                        self._refill_announced = True
+                        self._updates_needed._last = self._step  # 2026-11-08 fix: no backlog of updates from the refill
                     if not _training_started:
                         # =====================================================
                         # Phase 2: Warmup compile (sequential, main thread)
